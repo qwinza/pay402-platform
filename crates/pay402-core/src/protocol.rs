@@ -39,14 +39,20 @@ pub struct PaymentRequiredChallenge {
     pub protocol_version: String,
     pub request_id: Uuid,
     pub network: String,
+    pub chain_id: u64,
     pub asset: String,
     pub pay_to: String,
+    pub provider: String,
     pub amount_micro_usdc: MicroUsdc,
     pub fee_micro_usdc: MicroUsdc,
     pub fee_bps: u16,
     pub request_hash: String,
+    pub salt: String,
+    pub nonce: String,
     pub valid_before: u64,
     pub resource: String,
+    pub eip712_name: String,
+    pub eip712_version: String,
 }
 
 /// EIP-3009 `receiveWithAuthorization` parameters signed by the agent wallet.
@@ -84,12 +90,13 @@ impl fmt::Debug for PaymentProof {
     }
 }
 
-/// Ledger lifecycle states matching `payment_ledger.status` CHECK constraint.
+/// Ledger and response lifecycle states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettlementStatus {
     Challenged,
     Reserved,
+    Queued,
     AbortedUpstreamFail,
     Settling,
     Settled,
@@ -103,6 +110,8 @@ pub enum SettlementStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PaymentResponseHeader {
     pub request_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_id: Option<Uuid>,
     pub status: SettlementStatus,
     pub tx_hash: Option<String>,
     pub network: String,
@@ -116,19 +125,24 @@ pub struct PaymentResponseHeader {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     PaymentRequired,
+    PaymentInvalidProof,
     InvalidPaymentHeader,
     PayloadTooLarge,
     UnauthorizedPolicy,
     PolicyFrozen,
     RouteNotAllowed,
+    RouteNotFound,
     AmountExceedsLimit,
     DailyBudgetExceeded,
     RateLimitExceeded,
     LoopDetected,
     NonceReplayed,
+    NonceReplayDetected,
     McpBatchUnsupported,
     McpInvalidRequest,
     UpstreamBlockedSsrf,
+    UpstreamBadResponse,
+    UpstreamTimeout,
     UpstreamError,
     ServiceUnavailable,
     InternalError,
@@ -150,10 +164,14 @@ pub struct ErrorEnvelope {
 #[serde(rename_all = "camelCase")]
 pub struct SettlementEvent {
     pub event_id: Uuid,
+    pub ledger_id: Uuid,
     pub request_id: Uuid,
     pub route_id: Uuid,
     pub policy_id: Option<Uuid>,
     pub network: String,
+    pub provider_wallet: String,
+    pub fee_bps: u16,
+    pub salt: String,
     pub authorization: Eip3009Authorization,
     pub signature: String,
     pub amount_micro_usdc: MicroUsdc,
@@ -166,10 +184,14 @@ impl fmt::Debug for SettlementEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SettlementEvent")
             .field("event_id", &self.event_id)
+            .field("ledger_id", &self.ledger_id)
             .field("request_id", &self.request_id)
             .field("route_id", &self.route_id)
             .field("policy_id", &self.policy_id)
             .field("network", &self.network)
+            .field("provider_wallet", &self.provider_wallet)
+            .field("fee_bps", &self.fee_bps)
+            .field("salt", &self.salt)
             .field("authorization", &self.authorization)
             .field("signature", &"[REDACTED]")
             .field("amount_micro_usdc", &self.amount_micro_usdc)
@@ -234,21 +256,29 @@ mod tests {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             request_id: Uuid::nil(),
             network: "base-sepolia".to_owned(),
+            chain_id: 84_532,
             asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e".to_owned(),
             pay_to: "0x2222222222222222222222222222222222222222".to_owned(),
+            provider: "0x3333333333333333333333333333333333333333".to_owned(),
             amount_micro_usdc: MicroUsdc::new(100_000),
             fee_micro_usdc: MicroUsdc::new(1_500),
             fee_bps: 150,
             request_hash: format!("0x{}", "cd".repeat(32)),
+            salt: format!("0x{}", "01".repeat(32)),
+            nonce: format!("0x{}", "02".repeat(32)),
             valid_before: 1_900_000_000,
             resource: "/v1/data".to_owned(),
+            eip712_name: "USD Coin".to_owned(),
+            eip712_version: "2".to_owned(),
         };
 
         let raw_json = serde_json::to_value(&challenge).expect("to_value");
         assert!(raw_json.get("protocolVersion").is_some());
+        assert!(raw_json.get("chainId").is_some());
         assert!(raw_json.get("amountMicroUsdc").is_some());
         assert!(raw_json.get("feeMicroUsdc").is_some());
         assert!(raw_json.get("requestHash").is_some());
+        assert!(raw_json.get("eip712Name").is_some());
         assert!(raw_json.get("protocol_version").is_none());
 
         let encoded = encode_base64_json(&challenge).expect("encode");
@@ -276,7 +306,6 @@ mod tests {
 
     #[test]
     fn exact_boundary_encoded_header_accepted() {
-        // JSON string `"xxxx..."` with padding spaces to hit exact 16 KiB base64 length.
         let raw_len = (MAX_PAYMENT_HEADER_BYTES / 4) * 3;
         let json_str = format!("\"{}\"", "x".repeat(raw_len - 2));
         assert_eq!(json_str.len(), raw_len);
@@ -298,9 +327,30 @@ mod tests {
         assert_eq!(val["errorCode"], "MCP_BATCH_UNSUPPORTED");
         assert!(val.get("requestId").is_some());
 
+        let invalid = ErrorEnvelope {
+            error_code: ErrorCode::PaymentInvalidProof,
+            message: "bad sig".to_owned(),
+            request_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&invalid).expect("to_value")["errorCode"],
+            "PAYMENT_INVALID_PROOF"
+        );
+
+        let replay = ErrorEnvelope {
+            error_code: ErrorCode::NonceReplayDetected,
+            message: "replay".to_owned(),
+            request_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&replay).expect("to_value")["errorCode"],
+            "NONCE_REPLAY_DETECTED"
+        );
+
         let resp = PaymentResponseHeader {
             request_id: Uuid::nil(),
-            status: SettlementStatus::AbortedUpstreamFail,
+            ledger_id: Some(Uuid::nil()),
+            status: SettlementStatus::Queued,
             tx_hash: None,
             network: "base-sepolia".to_owned(),
             payer: "0x1111111111111111111111111111111111111111".to_owned(),
@@ -308,7 +358,8 @@ mod tests {
             fee_micro_usdc: MicroUsdc::new(1_500),
         };
         let resp_val = serde_json::to_value(&resp).expect("to_value");
-        assert_eq!(resp_val["status"], "aborted_upstream_fail");
+        assert_eq!(resp_val["status"], "queued");
+        assert!(resp_val.get("ledgerId").is_some());
     }
 
     #[test]
@@ -326,10 +377,14 @@ mod tests {
 
         let event = SettlementEvent {
             event_id: Uuid::nil(),
+            ledger_id: Uuid::nil(),
             request_id: Uuid::nil(),
             route_id: Uuid::nil(),
             policy_id: None,
             network: "base-sepolia".to_owned(),
+            provider_wallet: "0x3333333333333333333333333333333333333333".to_owned(),
+            fee_bps: 150,
+            salt: format!("0x{}", "01".repeat(32)),
             authorization: sample_auth(),
             signature: secret_sig.to_owned(),
             amount_micro_usdc: MicroUsdc::new(100_000),

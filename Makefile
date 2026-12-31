@@ -18,7 +18,7 @@ DETECT_FOUNDRY = \
 		FOUNDRY_BIN="$$(dirname "$$(command -v forge)")"; \
 	fi
 
-.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local
+.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2
 
 infra-up:
 	docker compose -f $(COMPOSE_FILE) up -d --wait
@@ -28,9 +28,12 @@ infra-down:
 	docker compose -f $(COMPOSE_FILE) down
 
 migrate:
-	docker compose -f $(COMPOSE_FILE) exec -T postgres \
-		psql -v ON_ERROR_STOP=1 -U $(POSTGRES_USER) -d $(POSTGRES_DB) \
-		< infra/migrations/0001_init.sql
+	@set -e; \
+	for f in infra/migrations/*.sql; do \
+		echo "Applying $$f ..."; \
+		docker compose -f $(COMPOSE_FILE) exec -T postgres \
+			psql -v ON_ERROR_STOP=1 -U $(POSTGRES_USER) -d $(POSTGRES_DB) < "$$f"; \
+	done
 
 check:
 	cargo fmt --all -- --check
@@ -124,4 +127,7 @@ contracts-deploy-local:
 	EXPECTED_TREASURY="$${TREASURY_ADDRESS:-$(DEFAULT_ANVIL_TREASURY)}"; \
 	test "$$(echo "$$TREASURY_READ" | tr '[:upper:]' '[:lower:]')" = "$$(echo "$$EXPECTED_TREASURY" | tr '[:upper:]' '[:lower:]')"; \
 	echo "OK: Local Anvil deployment verified."
+
+e2e-phase2:
+	bash tests/scripts/e2e-phase2.sh
 

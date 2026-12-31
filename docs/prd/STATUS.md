@@ -6,6 +6,55 @@
 | --- | --- | --- | --- |
 | Fase 0 | `PRD-00-INFRASTRUCTURE-FOUNDATION.md` | **DONE** | All 5 acceptance criteria passed; ready for Fase 1 (`PRD-01-SMART-CONTRACT.md`). |
 | Fase 1 | `PRD-01-SMART-CONTRACT.md` | **DONE** | All 7 acceptance criteria passed (build, 23 Foundry tests w/ 1,000 fuzz & 256×32 invariant runs, Slither 0 High / 0 Medium, Anvil local deploy verified via `cast call`, Phase 0 regression 25/25); ready for Fase 2 (`PRD-02-CORE-PROXY-AND-SETTLER.md`). |
+| Fase 2 | `PRD-02-CORE-PROXY-AND-SETTLER.md` | **DONE** | All 5 acceptance criteria passed (`make check` 0 warnings, `make test` 38/38 + 1 ignored e2e, `make infra-up && make migrate` idempotent 2×, `make e2e-phase2` 6/6 scenarios w/ exact Anvil balances, `make contracts-test` 23/23 + zero isolation/float violations); ready for Fase 3 (`PRD-03-WALLET-FIREWALL-AND-SDK.md`). |
+
+---
+
+## Fase 2 — Core Reverse Proxy, SSRF Guard, EIP-3009 Verification & Isolated Settler Worker (Completed 2026-12-31)
+
+### Files Created / Modified
+- **Workspace & Tooling:** `Cargo.toml` (added `tests/mock-upstream` member and Phase 2 workspace deps `alloy-primitives`, `alloy-sol-types`, `alloy`, `sqlx`, `redis`, `reqwest`, `tower-http`, `rand`, `url`), `Makefile` (multi-file sorted `migrate` loop + `e2e-phase2` target), `.env.example` (Phase 2 non-secret config template).
+- **Database Migration:** `infra/migrations/0002_settlement_events.sql` (append-only `settlement_events` table, `v_payment_ledger_latest` view using `LEFT JOIN LATERAL`, least-privilege grants with no `UPDATE`/`DELETE` to app roles, plus `GRANT SELECT ON TABLE accounts TO pay402_proxy`).
+- **Core Crate (`crates/pay402-core/`):**
+  - `crates/pay402-core/Cargo.toml`, `crates/pay402-core/src/lib.rs`
+  - `crates/pay402-core/src/protocol.rs` (extended `PaymentRequiredChallenge`, `SettlementStatus::Queued`, `PaymentResponseHeader.ledger_id`, `ErrorCode` variants, and `SettlementEvent` with redacted `Debug` signature)
+  - `crates/pay402-core/src/eip3009.rs` (NEW: `normalize_request_path`, `compute_request_hash`, `encode_nonce_preimage`, `compute_nonce` 192-byte ABI + keccak256, `ReceiveWithAuthorization` EIP-712 digest, low-s `parse_signature_vrs`, `verify_receive_with_authorization`, and unit test suite)
+- **Public Data-Plane Proxy (`services/proxy/` — strict isolation, zero `RELAYER_PRIVATE_KEY`):**
+  - `services/proxy/Cargo.toml`
+  - `services/proxy/src/config.rs`, `services/proxy/src/ssrf.rs`, `services/proxy/src/db.rs` (`SET ROLE pay402_proxy`, append-only `INSERT`), `services/proxy/src/rpc.rs` (read-only `eth_call` for `balanceOf` & `authorizationState`), `services/proxy/src/forwarder.rs` (2 MiB cap, header sanitization, traversal guard), `services/proxy/src/handlers.rs` (REST & MCP 402 flow, Redis challenge/nonce anti-replay, post-2xx enqueue), `services/proxy/src/main.rs` (`TraceLayer`, graceful shutdown)
+- **Isolated Settler Worker (`services/settler/`):**
+  - `services/settler/Cargo.toml`
+  - `services/settler/src/config.rs` (redacted `RELAYER_PRIVATE_KEY`), `services/settler/src/signer.rs` (`SettlementSigner` trait + `LocalPrivateKeySigner`), `services/settler/src/db.rs` (`SET ROLE pay402_settler`, append-only `settlement_events`), `services/settler/src/tx_manager.rs` (`PaymentSplitter.settle` via `alloy`, gas cap, revert vs transient classification, `splitter_bindings` wrapper), `services/settler/src/main.rs` (Redis Streams consumer group, retries w/ exponential backoff, DLQ routing, graceful shutdown)
+- **Mock Upstream & E2E Tests:**
+  - `tests/mock-upstream/Cargo.toml`, `tests/mock-upstream/src/main.rs` (removed `tests/mock-upstream/.gitkeep`)
+  - `services/settler/tests/e2e_phase2.rs` (6-scenario `#[ignore]` integration test)
+  - `tests/scripts/e2e-phase2.sh` (self-contained runner with Anvil timestamp sync, service isolation `env -u RELAYER_PRIVATE_KEY`, log secret-leak check, and `EXIT` cleanup trap)
+
+### Acceptance Criteria Verification Results
+- [x] **1. `make check`** — exit code `0`: `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` finished in `19.69s` with **0 warnings, 0 errors, and 0 `unused_workspace_dependencies` notices**.
+- [x] **2. `make test`** — exit code `0`, **38 passed, 0 failed, 1 ignored (`e2e_phase2`)**:
+  - `pay402-core`: **30 passed** (including `compute_nonce_matches_phase1_reference_vector` matching `0xf6937c88db0f8dfb00f789887100d993ea6f36a68c752a9c7e7d272bd089135e`, `compute_request_hash_normalizes_and_detects_single_byte_change`, and all 6 EIP-712 verification tests including malleable high-`s` rejection).
+  - `pay402-proxy`: **6 passed** (default-deny SSRF IPv4/IPv6/mapped-IPv4/metadata/scheme checks, `allow_local` loopback-only check, header sanitization, URL traversal rejection, `healthz`).
+  - `pay402-settler`: **2 passed** (`config_requires_core_urls`, `config_redacts_relayer_private_key_in_debug`).
+  - `mock-upstream`: **0 tests**, ok.
+- [x] **3. `make infra-up && make migrate` (idempotent 2×)** — exit code `0`. Both `0001_init.sql` and `0002_settlement_events.sql` applied twice cleanly. Verified 6 tables (`accounts`, `agent_policies`, `audit_events`, `paid_routes`, `payment_ledger`, `settlement_events`) and 1 view (`v_payment_ledger_latest`). Verified grants: `pay402_settler` has `INSERT`/`SELECT` on `settlement_events` and `SELECT` on `v_payment_ledger_latest`; `pay402_proxy` and `pay402_dashboard` have `SELECT` on both; **zero** `UPDATE`/`DELETE` grants on `settlement_events` or `v_payment_ledger_latest`.
+- [x] **4. `make e2e-phase2`** — exit code `0` (`24s`, `e2e_phase2_all_six_scenarios` **1 passed, 0 failed**, Anvil `MockUSDC` = `0x8A791620dd6260079BF849Dc5567aDC3F2FdC318`, `PaymentSplitter` = `0x610178dA211FEF7D417bC0e6FeD39F05609AD788`; Anvil `block.timestamp` synced `1798647197` → `1798704918`):
+  - **Initial Anvil balances (micro-USDC):** `payer=10000000000`, `provider=0`, `treasury=0`, `splitter=0`.
+  - **Scenario 1 (REST Happy Path):** `402` → sign EIP-3009 → `200 OK` + `X-PAYMENT-RESPONSE` (`status: "queued"`); settled on-chain `tx=0x9e6a6cb103c79beb820fbace469fbd794ff419cd883e62c2bda90e92b4dcd16e`, `gas=131532`, `provider+985000`, `treasury+15000`, `splitter=0`.
+  - **Scenario 2 (MCP Free vs Paid vs Batch):** `tools/list` → `200 OK` (free); batch JSON array → `400 MCP_BATCH_UNSUPPORTED`; `tools/call` (`weather_lookup`) → `402` → sign → `200 OK` settled `tx=0x1a87b603669433390ec3e5204522228e4a21ec767e8a35d4d8cb21cd6da8af38`, `gas=97332`.
+  - **Scenario 3 (Header Sanitization):** `x-payment`, `x-agent-policy-key`, and `authorization` absent upstream; `x-pay402-verified=true`, `x-pay402-payer`, and `x-pay402-request-id` (`req_*`) injected.
+  - **Scenario 4 (Body Tampering):** 1-byte body modification rejected `402 PAYMENT_INVALID_PROOF`.
+  - **Scenario 5 (Replay Protection):** reused `X-PAYMENT` nonce rejected `409 NONCE_REPLAY_DETECTED`.
+  - **Scenario 6 (Upstream 500 No-Charge):** `502 UPSTREAM_BAD_RESPONSE`, `payment_ledger.status=aborted_upstream_fail` (`upstream_status=500`), `settlement_events` count `0`, Redis `stream:settlements` length unchanged (`2`), `payer` balance unchanged (`9998000000`).
+  - **Final Anvil balances (micro-USDC):** `payer=9998000000` (delta `-2000000`), `provider=1970000` (delta `+1970000`), `treasury=30000` (delta `+30000`), `splitter=0`.
+  - **Log secret-leak check:** passed (0 leaks of `RELAYER_PRIVATE_KEY` or `X-AGENT-POLICY-KEY`).
+- [x] **5. Phase 1 regression & security audits** — exit code `0`:
+  - `make contracts-test`: **23 passed, 0 failed, 0 skipped** (`PaymentSplitterTest` 22 incl. 1,000 fuzz runs + `CANONICAL_NONCE_VECTOR`; `PaymentSplitterInvariantTest` 256 runs, 8,192 calls, 0 reverts).
+  - Isolation audit (`grep -rn "RELAYER_PRIVATE_KEY" services/proxy/`): **0 matches**.
+  - Zero-float audit (`grep -rnE '\b(f32|f64|float|DOUBLE)\b' crates/ services/ tests/mock-upstream/`): **0 matches**.
+  - Leftover processes (`pgrep -fl 'mock-upstream|pay402-proxy|pay402-settler'`): **0 running**.
+
+**Fase 2 is signed off and ready to proceed to Fase 3 (`PRD-03-WALLET-FIREWALL-AND-SDK.md`).**
 
 ---
 
