@@ -18,7 +18,7 @@ DETECT_FOUNDRY = \
 		FOUNDRY_BIN="$$(dirname "$$(command -v forge)")"; \
 	fi
 
-.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3 dashboard-check dashboard-test dashboard-build e2e-phase4
+.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3 dashboard-check dashboard-test dashboard-build e2e-phase4 security-test load-test e2e-agent
 
 infra-up:
 	docker compose -f $(COMPOSE_FILE) up -d --wait
@@ -174,4 +174,13 @@ dashboard-build:
 
 e2e-phase4:
 	bash tests/scripts/e2e-phase4.sh
+
+security-test:
+	bash tests/security/security-test.sh
+
+load-test:
+	bash tests/load/load-test.sh
+
+e2e-agent:
+	bash tests/agent-e2e/e2e-agent.sh
 

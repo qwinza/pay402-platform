@@ -9,6 +9,36 @@
 | Fase 2 | `PRD-02-CORE-PROXY-AND-SETTLER.md` | **DONE** | All 5 acceptance criteria passed (`make check` 0 warnings, `make test` 38/38 + 1 ignored e2e, `make infra-up && make migrate` idempotent 2×, `make e2e-phase2` 6/6 scenarios w/ exact Anvil balances, `make contracts-test` 23/23 + zero isolation/float violations); ready for Fase 3 (`PRD-03-WALLET-FIREWALL-AND-SDK.md`). |
 | Fase 3 | `PRD-03-WALLET-FIREWALL-AND-SDK.md` | **DONE** | All 6 acceptance criteria passed (`make check && make test` 0 warnings / 43/43 incl. live Redis Lua, `make sdk-python-test` 21/21, `make sdk-ts-test` strict `tsc` + 12/12 `vitest` + build, `make migrate` 2× idempotent w/ strict least-privilege `pay402_proxy`, `make e2e-phase3` 8/8 incl. exact 2/20 TOCTOU concurrency split & `blocked_ledger=22`, `make e2e-phase2` 6/6 + `make contracts-test` 23/23 + zero isolation/float/process violations); ready for Fase 4 (`PRD-04-DASHBOARD-AND-CONTROL-PLANE.md`). |
 | Fase 4 | `PRD-04-DASHBOARD-AND-CONTROL-PLANE.md` | **DONE** | All 5 acceptance criteria passed (`make migrate` 2× idempotent w/ `sessions` & least-privilege `pay402_dashboard`, `make dashboard-check && make dashboard-test && make dashboard-build` strict `tsc` 0 errors / 19/19 `vitest` / clean Next.js 15.5.31 prod build, `make e2e-phase4` 7/7 incl. anti-IDOR, instant kill-switch & exact Anvil balances, full regressions `check`/`test`/`sdk-python`/`sdk-ts`/`contracts`/`e2e-phase2`/`e2e-phase3` + zero isolation/float/process violations); ready for Fase 5 (`PRD-05-SECURITY-TESTING-AND-HARDENING.md`). |
+| Fase 5 | `PRD-05-SECURITY-TESTING-AND-HARDENING.md` | **DONE** | All 7 acceptance criteria passed (`make check && make test` 0 warnings / 51/51 incl. 12,500 `proptest` cases + Slowloris/302-redirect/SSRF tests, `make security-test` SEC-01 1/99 & SEC-02 5/95 w/ exact Anvil balances & SEC-03..SEC-06 green, `make load-test` via `k6-docker` on release build: 107,028 reqs @ 2,097.12 RPS, `overhead_p95=2.15ms`, `402 p95=12.98ms`, `0` 5xx, `spike_429=15`, `recovery=100%`, `make e2e-agent` discovery + 2 settled + prompt injection blocked, full Fase 0–4 regressions + `docs/security/phase5-hardening-report.md`); ready for Fase 6 (`PRD-06-PRODUCTION-AND-CAPPED-LAUNCH.md`). |
+
+---
+
+## Fase 5 — Adversarial Security Testing, Fuzzing, Load Profiling & Hardening (Completed 2026-12-31)
+
+### Files Created / Modified
+- **Fuzzing & Cargo Deps:** `Cargo.toml` (`proptest`, `hyper`, `hyper-util`, `tower-http` `timeout`), `Cargo.lock`, `crates/pay402-core/Cargo.toml`, `crates/pay402-core/tests/fuzz_proptest.rs` (5 properties × 2,500 = **12,500 cases** + 2 deterministic edge tests).
+- **Proxy Hardening & Perf (`services/proxy/`):** `Cargo.toml`, `src/ssrf.rs` (raw authority obfuscated IPv4 check, trailing-dot normalization, metadata/`.internal` blocklist, pooled `SsrfDnsResolver`), `src/forwarder.rs` (pooled client reuse, `SsrfError` chain extraction, `3xx` `Location` SSRF block & rollback), `src/config.rs` (`PROXY_HEADER_READ_TIMEOUT_SECS`, `PROXY_REQUEST_TIMEOUT_SECS`, `PAY402_ROUTE_CACHE_TTL_MS`), `src/db.rs` (`max_connections=32`, `min_connections=4`, bounded 1,024-entry 2s active-route TTL cache — never caching policies/kill-switch/`None`/`Err`), `src/handlers.rs` (pooled client + SSRF `403` mapping), `src/main.rs` (hardened `hyper` HTTP/1.1 Slowloris server w/ `TokioTimer`, `TimeoutLayer`, Redis 2s fail-closed `ConnectionManagerConfig`, Slowloris unit test).
+- **Dashboard Hardening (`apps/dashboard/`):** `src/lib/validation.ts` (obfuscated IPv4 + trailing-dot SSRF blocking), `src/lib/csrf.ts` (fail-closed `403` when both `Origin` and `Referer` missing on unsafe methods), `test/validation.test.ts`, `test/security.test.ts`.
+- **Mock Upstream & Suites:** `tests/mock-upstream/src/main.rs` (`/redirect-ssrf`, `/mcp-agent`, `/untrusted-feed`), `tests/security/{run_security_suite.py,security-test.sh}`, `tests/load/{proxy_load.js,load-test.sh}` (removed `.gitkeep`), `tests/agent-e2e/{agent_simulation.py,e2e-agent.sh}`, `tests/scripts/e2e-phase2.sh` (pre-sync `e2e_phase2` test build), `Makefile` (`security-test`, `load-test`, `e2e-agent`), `.gitignore` (`tsconfig.tsbuildinfo`, `*.tsbuildinfo`, load-test temp outputs).
+- **Report:** `docs/security/phase5-hardening-report.md`.
+
+### Acceptance Criteria Verification Results
+- [x] **1. `make check && make test`** — exit code `0`: `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**; **51 passed, 0 failed, 1 ignored** (`pay402-core` 30 + `fuzz_proptest` 6 [12,500 cases], `pay402-proxy` 13, `pay402-settler` 2).
+- [x] **2. `make security-test`** — exit code `0` (**6/6 passed**, re-verified after route cache):
+  - `SEC-01`: 100-way replay → `ok=1`, `replay_409=99`, `errors_5xx=0`, Anvil `-1,000,000` / `+985,000` / `+15,000` / `splitter=0`.
+  - `SEC-02`: 100-way TOCTOU → `ok=5`, `blocked_403=95`, `errors_5xx=0`, Redis `fw:daily=5000000`, Anvil `-5,000,000` / `+4,925,000` / `+75,000` / `splitter=0`.
+  - `SEC-03`: 18/18 Dashboard SSRF vectors (`400`), 5/5 strict proxy routes (`403`), MCP/REST `302` redirect traps blocked (`403`) & rolled back.
+  - `SEC-04`: 2.5 MiB body `413`, 20 KiB `X-PAYMENT` `402`, 520-level JSON `400`, non-UTF8 `400`, batch smuggling `400`, unknown MCP `400`, Slowloris closed at `3.0s`, `0` 5xx.
+  - `SEC-05`: 3/3 SQLi rejected (`400`/`401`), CSRF missing/cross-origin `403`, revoked session `401`, tables intact.
+  - `SEC-06`: `/slow` timeout `504 UPSTREAM_TIMEOUT` (`2.03s`) w/ Redis rollback & `aborted_upstream_fail`; Redis outage → `503 SERVICE_UNAVAILABLE`.
+- [x] **3. `make load-test` (`k6-docker` on `--release` binary)** — exit code `0` (all SLO gates passed):
+  - Before route cache: 58,637 reqs @ 1,125.81 RPS, `overhead_p95=25.01ms`, `402 p95=37.18ms`.
+  - After 2s active-route cache: **107,028 reqs @ 2,097.12 RPS**, `unexpected_5xx=0`, **`overhead_p95=2.15ms`** (`<=20ms`), **`402 p95=12.98ms`** (`p99=20.97ms`, `<=25ms`), `spike_429_count=15`, `recovery_ok_rate=1.0`.
+- [x] **4. `make e2e-agent`** — exit code `0`: free discovery + 2 paid tasks settled (`spent=1,500,000`, `provider=+1,477,500`, `treasury=+22,500`, `splitter=0`) + prompt injection blocked (`DOMAIN_NOT_ALLOWED`, `MAX_PER_CALL_EXCEEDED`, `FIREWALL_LOOP_DETECTED`, `LOCAL_LOOP_DETECTED`).
+- [x] **5. Dependency Audit & Report** — `docs/security/phase5-hardening-report.md` written w/ exact `npm audit --omit=dev` advisories (`dashboard`: `postcss <=8.5.22` build-time only; `sdk-ts`: `ws 8.0.0-8.23.3` unused in offline signing) and `cargo-audit` status (not installed locally; flagged for Phase 6 CI).
+- [x] **6. Full Phase 0–4 Regressions & Audits** — exit code `0`: `contracts-test` (23/23), `sdk-python-test` (21/21), `sdk-ts-test` (12/12), `dashboard-check`/`test`/`build` (19/19), `e2e-phase2` (6/6), `e2e-phase3` (8/8), `e2e-phase4` (7/7), `0` `RELAYER_PRIVATE_KEY` in `proxy`/`dashboard`, `0` float money matches, `0` leftover background processes.
+
+**Fase 5 is signed off and ready to proceed to Fase 6 (`PRD-06-PRODUCTION-AND-CAPPED-LAUNCH.md`).**
 
 ---
 

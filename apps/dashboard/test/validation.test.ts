@@ -46,7 +46,16 @@ describe("validation.ts security and schema checks", () => {
       "http://[64:ff9b::169.254.169.254]/meta",
       "http://[fc00::1]/ula",
       "http://[fe80::1]/link",
+      "http://2130706433/admin",
+      "http://0x7f000001/admin",
+      "http://0177.0.0.1/admin",
+      "http://127.1/admin",
+      "http://127.0.0.1./admin",
+      "http://169.254.169.254./latest/meta-data/",
+      "http://localhost./api",
+      "http://metadata.google.internal./computeMetadata/v1/",
       "file:///etc/passwd",
+      "gopher://127.0.0.1:6379",
       "http://user:pass@example.com/api",
     ];
     for (const bad of blockedUrls) {
@@ -55,9 +64,15 @@ describe("validation.ts security and schema checks", () => {
 
     expect(validateUpstreamUrl("https://api.example.com/v1/data", false).ok).toBe(true);
 
-    // allowLocal permits ONLY loopback while still blocking metadata & RFC1918
+    // allowLocal permits ONLY canonical loopback while still blocking metadata, RFC1918, and obfuscated IPv4
     expect(validateUpstreamUrl("http://127.0.0.1:19092/mcp", true).ok).toBe(true);
+    expect(validateUpstreamUrl("http://2130706433/admin", true).ok).toBe(false);
+    expect(validateUpstreamUrl("http://0x7f000001/admin", true).ok).toBe(false);
+    expect(validateUpstreamUrl("http://0177.0.0.1/admin", true).ok).toBe(false);
+    expect(validateUpstreamUrl("http://127.1/admin", true).ok).toBe(false);
     expect(validateUpstreamUrl("http://169.254.169.254/latest/meta-data/", true).ok).toBe(false);
+    expect(validateUpstreamUrl("http://169.254.169.254./latest/meta-data/", true).ok).toBe(false);
+    expect(validateUpstreamUrl("http://metadata.google.internal./", true).ok).toBe(false);
     expect(validateUpstreamUrl("http://10.0.0.1/internal", true).ok).toBe(false);
     expect(validateUpstreamUrl("http://192.168.1.1/router", true).ok).toBe(false);
   });

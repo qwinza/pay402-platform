@@ -235,9 +235,27 @@ function validateIpv6Literal(raw: string, allowLocal: boolean): string | null {
   return null;
 }
 
+function extractRawAuthorityHost(raw: string): string | null {
+  const schemeIdx = raw.indexOf("://");
+  if (schemeIdx === -1) return null;
+  const afterScheme = raw.slice(schemeIdx + 3);
+  const authority = afterScheme.split(/[/?#]/, 1)[0] ?? "";
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = (atIdx === -1 ? authority : authority.slice(atIdx + 1)).trim();
+  if (!hostPort) return null;
+  if (hostPort.startsWith("[")) {
+    const closeIdx = hostPort.indexOf("]");
+    return closeIdx === -1 ? null : hostPort.slice(1, closeIdx);
+  }
+  return hostPort.split(":", 1)[0] ?? null;
+}
+
+const CANONICAL_IPV4_REGEX = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+
 /**
  * Pre-validates upstream URLs against SSRF targets.
  * Mirrors `services/proxy/src/ssrf.rs` deny-lists (loopback allowed only if `allowLocal === true`).
+ * Rejects obfuscated IPv4 notations (decimal, hex, octal, shorthand) and trailing-dot bypasses.
  */
 export function validateUpstreamUrl(
   raw: unknown,
@@ -265,25 +283,36 @@ export function validateUpstreamUrl(
     return { ok: false, error: "upstream_url is missing a host" };
   }
 
-  if (BLOCKED_METADATA_HOSTS.has(rawHost) || rawHost.endsWith(".internal")) {
-    return { ok: false, error: "cloud metadata / internal hostnames are blocked" };
-  }
-
   const unbracketed =
     rawHost.startsWith("[") && rawHost.endsWith("]")
       ? rawHost.slice(1, -1)
       : rawHost;
+  const hostNoTrailingDot = unbracketed.replace(/\.+$/, "");
+  if (!hostNoTrailingDot) {
+    return { ok: false, error: "upstream_url is missing a host" };
+  }
 
-  if (unbracketed === "localhost" || unbracketed.endsWith(".localhost")) {
+  if (
+    BLOCKED_METADATA_HOSTS.has(hostNoTrailingDot) ||
+    hostNoTrailingDot.endsWith(".internal")
+  ) {
+    return { ok: false, error: "cloud metadata / internal hostnames are blocked" };
+  }
+
+  if (hostNoTrailingDot === "localhost" || hostNoTrailingDot.endsWith(".localhost")) {
     if (!allowLocal) {
       return { ok: false, error: "localhost upstream URL is blocked" };
     }
     return { ok: true, value: parsed.toString() };
   }
 
-  const ipVersion = isIP(unbracketed);
+  const ipVersion = isIP(hostNoTrailingDot);
   if (ipVersion === 4) {
-    const octets = unbracketed.split(".").map((p) => Number.parseInt(p, 10));
+    const rawAuthorityHost = extractRawAuthorityHost(trimmed)?.replace(/\.+$/, "").toLowerCase() ?? "";
+    if (!CANONICAL_IPV4_REGEX.test(rawAuthorityHost)) {
+      return { ok: false, error: "non-canonical or obfuscated IPv4 host notation is blocked" };
+    }
+    const octets = hostNoTrailingDot.split(".").map((p) => Number.parseInt(p, 10));
     const tuple: [number, number, number, number] = [
       octets[0] ?? 0,
       octets[1] ?? 0,
@@ -295,13 +324,13 @@ export function validateUpstreamUrl(
       return { ok: false, error: blocked };
     }
   } else if (ipVersion === 6) {
-    const blocked = validateIpv6Literal(unbracketed, allowLocal);
+    const blocked = validateIpv6Literal(hostNoTrailingDot, allowLocal);
     if (blocked) {
       return { ok: false, error: blocked };
     }
-  } else if (unbracketed.includes(":")) {
+  } else if (hostNoTrailingDot.includes(":")) {
     // Defense-in-depth for non-standard IPv6 forms
-    const blocked = validateIpv6Literal(unbracketed, allowLocal);
+    const blocked = validateIpv6Literal(hostNoTrailingDot, allowLocal);
     if (blocked) {
       return { ok: false, error: blocked };
     }

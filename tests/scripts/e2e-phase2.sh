@@ -130,8 +130,9 @@ SELECT id, 'e2e-rest-500', 'rest', 'http://${MOCK_ADDR}/fail-500', 'POST', '/*',
 FROM accounts WHERE email = 'e2e-phase2@pay402.local';
 SQL
 
-echo "=== [4/6] Building mock-upstream, pay402-proxy, and pay402-settler ==="
+echo "=== [4/6] Building mock-upstream, pay402-proxy, pay402-settler, and e2e test binary ==="
 cargo build --bin mock-upstream --bin pay402-proxy --bin pay402-settler
+cargo test --package pay402-settler --test e2e_phase2 --no-run
 
 echo "=== [5/6] Launching services (proxy isolated without RELAYER_PRIVATE_KEY) ==="
 MOCK_UPSTREAM_BIND_ADDR="$MOCK_ADDR" RUST_LOG=info \

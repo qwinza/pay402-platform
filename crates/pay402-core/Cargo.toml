@@ -18,3 +18,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 alloy.workspace = true
+proptest.workspace = true

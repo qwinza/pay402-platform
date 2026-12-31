@@ -43,6 +43,7 @@ pub struct AppState {
     pub db: ProxyDb,
     pub redis: ConnectionManager,
     pub rpc: ReadOnlyRpcClient,
+    pub http_client: reqwest::Client,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,9 +314,22 @@ async fn handle_rest(
         }
     };
 
-    let target_url = match build_target_url(&route.upstream_url, rest_path.as_deref(), uri.query())
-    {
+    let target_url = match build_target_url(
+        &route.upstream_url,
+        rest_path.as_deref(),
+        uri.query(),
+        state.config.allow_local_upstream,
+    ) {
         Ok(url) => url,
+        Err(ForwardError::SsrfBlocked(err)) => {
+            tracing::warn!(%request_id, error = %err, "SSRF guard blocked REST upstream URL");
+            return error_response(
+                StatusCode::FORBIDDEN,
+                ErrorCode::UpstreamBlockedSsrf,
+                "upstream target blocked by SSRF policy",
+                Some(request_id),
+            );
+        }
         Err(err) => {
             tracing::warn!(%request_id, error = %err, "invalid upstream URL configuration");
             return error_response(
@@ -397,8 +411,22 @@ pub async fn mcp_handler(
         }
     };
 
-    let target_url = match build_target_url(&route.upstream_url, None, uri.query()) {
+    let target_url = match build_target_url(
+        &route.upstream_url,
+        None,
+        uri.query(),
+        state.config.allow_local_upstream,
+    ) {
         Ok(url) => url,
+        Err(ForwardError::SsrfBlocked(err)) => {
+            tracing::warn!(%request_id, error = %err, "SSRF guard blocked MCP upstream URL");
+            return error_response(
+                StatusCode::FORBIDDEN,
+                ErrorCode::UpstreamBlockedSsrf,
+                "upstream target blocked by SSRF policy",
+                Some(request_id),
+            );
+        }
         Err(err) => {
             tracing::warn!(%request_id, error = %err, "invalid MCP upstream URL configuration");
             return error_response(
@@ -415,6 +443,7 @@ pub async fn mcp_handler(
             tracing::debug!(%request_id, slug = %route.slug, method = %mcp_method, "forwarding free MCP method");
             let req_id_hdr = request_id_header_value(request_id);
             match forward_request(ForwardParams {
+                http_client: &state.http_client,
                 target_url: &target_url,
                 method: &method,
                 incoming_headers: &headers,
@@ -422,7 +451,6 @@ pub async fn mcp_handler(
                 request_id_header: &req_id_hdr,
                 verified_payer: None,
                 allow_local_upstream: state.config.allow_local_upstream,
-                connect_timeout: Duration::from_secs(state.config.upstream_connect_timeout_secs),
                 request_timeout: Duration::from_secs(state.config.upstream_timeout_secs),
             })
             .await
@@ -1035,6 +1063,7 @@ async fn process_paid_request(
     let ledger_id = Uuid::new_v4();
 
     let forward_result = forward_request(ForwardParams {
+        http_client: &state.http_client,
         target_url: &target_url,
         method: &method,
         incoming_headers: &headers,
@@ -1042,7 +1071,6 @@ async fn process_paid_request(
         request_id_header: &req_id_hdr,
         verified_payer: Some(&payer_hex),
         allow_local_upstream: state.config.allow_local_upstream,
-        connect_timeout: Duration::from_secs(state.config.upstream_connect_timeout_secs),
         request_timeout: Duration::from_secs(state.config.upstream_timeout_secs),
     })
     .await;

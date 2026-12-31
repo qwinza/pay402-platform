@@ -1,13 +1,25 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use pay402_core::MicroUsdc;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
+const MAX_ROUTE_CACHE_ENTRIES: usize = 1_024;
+
+#[derive(Debug, Clone)]
+struct RouteCacheEntry {
+    route: PaidRouteRecord,
+    expires_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct ProxyDb {
     pool: PgPool,
+    route_cache: Arc<RwLock<HashMap<(String, String), RouteCacheEntry>>>,
+    route_cache_ttl: Duration,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -65,10 +77,16 @@ pub struct NewAuditEvent {
 
 impl ProxyDb {
     /// Connects to PostgreSQL and enforces least-privilege `SET ROLE pay402_proxy` on every connection.
-    pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
+    /// Configures a bounded short-TTL in-memory cache strictly for active `PaidRouteRecord` lookups.
+    /// Agent policies and kill-switch flags are NEVER cached.
+    pub async fn connect(
+        database_url: &str,
+        route_cache_ttl: Duration,
+    ) -> Result<Self, sqlx::Error> {
         let options: PgConnectOptions = database_url.parse()?;
         let pool = PgPoolOptions::new()
-            .max_connections(16)
+            .max_connections(32)
+            .min_connections(4)
             .acquire_timeout(Duration::from_secs(5))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
@@ -78,7 +96,11 @@ impl ProxyDb {
             })
             .connect_with(options)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            route_cache: Arc::new(RwLock::new(HashMap::new())),
+            route_cache_ttl,
+        })
     }
 
     pub async fn find_active_route(
@@ -86,7 +108,18 @@ impl ProxyDb {
         slug: &str,
         protocol: &str,
     ) -> Result<Option<PaidRouteRecord>, sqlx::Error> {
-        sqlx::query_as::<_, PaidRouteRecord>(
+        let cache_key = (slug.to_owned(), protocol.to_owned());
+        if !self.route_cache_ttl.is_zero() {
+            if let Ok(guard) = self.route_cache.read() {
+                if let Some(entry) = guard.get(&cache_key) {
+                    if Instant::now() < entry.expires_at {
+                        return Ok(Some(entry.route.clone()));
+                    }
+                }
+            }
+        }
+
+        let record = sqlx::query_as::<_, PaidRouteRecord>(
             r#"
             SELECT
                 r.id,
@@ -109,7 +142,31 @@ impl ProxyDb {
         .bind(slug)
         .bind(protocol)
         .fetch_optional(&self.pool)
-        .await
+        .await?;
+
+        // Cache ONLY positive active-route results (never cache None or Err — fail closed).
+        if let Some(ref found) = record {
+            if !self.route_cache_ttl.is_zero() {
+                if let Ok(mut guard) = self.route_cache.write() {
+                    let now = Instant::now();
+                    if guard.len() >= MAX_ROUTE_CACHE_ENTRIES {
+                        guard.retain(|_, entry| now < entry.expires_at);
+                        if guard.len() >= MAX_ROUTE_CACHE_ENTRIES {
+                            guard.clear();
+                        }
+                    }
+                    guard.insert(
+                        cache_key,
+                        RouteCacheEntry {
+                            route: found.clone(),
+                            expires_at: now + self.route_cache_ttl,
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(record)
     }
 
     pub async fn find_policy_by_key_hash(

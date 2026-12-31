@@ -11,6 +11,11 @@ use std::time::Duration;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{any, get, post};
 use axum::Router;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use tokio::net::TcpListener;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -19,14 +24,20 @@ use crate::db::ProxyDb;
 use crate::forwarder::MAX_BODY_BYTES;
 use crate::handlers::{healthz, mcp_handler, rest_root_handler, rest_subpath_handler, AppState};
 use crate::rpc::ReadOnlyRpcClient;
+use crate::ssrf::build_ssrf_client;
 
 fn build_router(state: AppState) -> Router {
+    let req_timeout = Duration::from_secs(state.config.http_request_timeout_secs);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/p/{slug}", any(rest_root_handler))
         .route("/p/{slug}/{*rest}", any(rest_subpath_handler))
         .route("/mcp/{slug}", post(mcp_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::GATEWAY_TIMEOUT,
+            req_timeout,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -54,6 +65,51 @@ async fn shutdown_signal() {
     }
 }
 
+/// Serves an Axum `Router` over HTTP/1.1 with strict Slowloris protections:
+/// header read timeout, max header count, max buffer size, and graceful shutdown.
+async fn serve_hardened_http1(
+    listener: TcpListener,
+    app: Router,
+    header_read_timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    tokio::pin!(shutdown);
+    let mut http_builder = http1::Builder::new();
+    http_builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
+        .max_headers(100)
+        .max_buf_size(64 * 1024)
+        .keep_alive(true);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!(service = "pay402-proxy", "shutdown signal received; stopping listener");
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, remote_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to accept TCP connection");
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let service = TowerToHyperService::new(app.clone());
+                let builder = http_builder.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    if let Err(err) = builder.serve_connection(io, service).await {
+                        tracing::debug!(%remote_addr, error = %err, "connection closed");
+                    }
+                });
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -69,13 +125,20 @@ async fn main() {
         );
     }
 
-    let db = ProxyDb::connect(&config.database_url)
-        .await
-        .expect("failed to connect proxy to PostgreSQL");
+    let db = ProxyDb::connect(
+        &config.database_url,
+        Duration::from_millis(config.route_cache_ttl_ms),
+    )
+    .await
+    .expect("failed to connect proxy to PostgreSQL");
 
     let redis_client =
         redis::Client::open(config.redis_url.as_str()).expect("invalid REDIS_URL for proxy");
-    let redis = redis::aio::ConnectionManager::new(redis_client)
+    let redis_cfg = redis::aio::ConnectionManagerConfig::new()
+        .set_connection_timeout(Duration::from_secs(2))
+        .set_response_timeout(Duration::from_secs(2))
+        .set_number_of_retries(1);
+    let redis = redis::aio::ConnectionManager::new_with_config(redis_client, redis_cfg)
         .await
         .expect("failed to connect proxy to Redis");
 
@@ -85,7 +148,15 @@ async fn main() {
     )
     .expect("failed to initialize read-only RPC client");
 
+    let http_client = build_ssrf_client(
+        config.allow_local_upstream,
+        Duration::from_secs(config.upstream_connect_timeout_secs),
+        Duration::from_secs(config.upstream_timeout_secs),
+    )
+    .expect("failed to build SSRF-guarded HTTP client");
+
     let bind_addr = config.bind_addr;
+    let header_read_timeout = Duration::from_secs(config.http_header_read_timeout_secs);
     tracing::info!(
         service = "pay402-proxy",
         protocol = pay402_core::PROTOCOL_VERSION,
@@ -94,6 +165,9 @@ async fn main() {
         network = %config.network,
         allow_local_upstream = config.allow_local_upstream,
         require_agent_policy = config.require_agent_policy,
+        header_read_timeout_secs = config.http_header_read_timeout_secs,
+        request_timeout_secs = config.http_request_timeout_secs,
+        route_cache_ttl_ms = config.route_cache_ttl_ms,
         "starting Pay402 reverse proxy"
     );
 
@@ -102,21 +176,28 @@ async fn main() {
         db,
         redis,
         rpc,
+        http_client,
     };
 
-    let listener = tokio::net::TcpListener::bind(bind_addr)
+    let listener = TcpListener::bind(bind_addr)
         .await
         .expect("failed to bind proxy listener");
 
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("proxy server exited with error");
+    serve_hardened_http1(
+        listener,
+        build_router(state),
+        header_read_timeout,
+        shutdown_signal(),
+    )
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::handlers::health_payload;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     #[test]
     fn healthz_payload_matches_spec() {
@@ -128,5 +209,44 @@ mod tests {
                 "service": "pay402-proxy"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn slowloris_incomplete_headers_disconnected_within_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = Router::new().route("/healthz", get(healthz));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            serve_hardened_http1(listener, app, Duration::from_millis(500), async move {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let mut sock = TcpStream::connect(addr).await.expect("connect");
+        // Send incomplete HTTP/1.1 headers (no terminating CRLFCRLF).
+        sock.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .expect("write partial headers");
+
+        let mut buf = [0u8; 256];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+            .await
+            .expect("server must close slowloris connection before 2s");
+        match read_res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    text.contains("408") || text.is_empty(),
+                    "unexpected response to slowloris: {text}"
+                );
+            }
+        }
+
+        let _ = tx.send(());
+        let _ = server.await;
     }
 }

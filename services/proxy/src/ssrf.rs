@@ -1,19 +1,30 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use thiserror::Error;
 use url::{Host, Url};
 
+const BLOCKED_METADATA_HOSTS: &[&str] = &["metadata.google.internal", "metadata.goog", "metadata"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SsrfError {
+    #[error("invalid URL syntax: {0}")]
+    InvalidUrl(String),
     #[error("disallowed URL scheme: {0}")]
     InvalidScheme(String),
     #[error("URL must not contain userinfo")]
     UserInfoDisallowed,
     #[error("URL is missing a host")]
     MissingHost,
+    #[error("non-canonical or obfuscated IPv4 host notation blocked: {0}")]
+    ObfuscatedIp(String),
+    #[error("blocked hostname {host}: {reason}")]
+    BlockedHost { host: String, reason: &'static str },
     #[error("blocked IP address {ip}: {reason}")]
     BlockedIp { ip: IpAddr, reason: &'static str },
     #[error("DNS resolution failed for host {host}: {reason}")]
@@ -220,6 +231,83 @@ fn validate_ipv6(v6: Ipv6Addr, original: IpAddr, allow_local: bool) -> Result<()
     Ok(())
 }
 
+/// Validates a domain hostname against cloud metadata, `.internal`, and `localhost` rules
+/// after normalizing trailing dots.
+pub fn validate_hostname(raw_domain: &str, allow_local: bool) -> Result<(), SsrfError> {
+    let normalized = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(SsrfError::MissingHost);
+    }
+
+    if BLOCKED_METADATA_HOSTS.contains(&normalized.as_str()) || normalized.ends_with(".internal") {
+        return Err(SsrfError::BlockedHost {
+            host: normalized,
+            reason: "cloud metadata or internal hostname",
+        });
+    }
+
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        if allow_local {
+            return Ok(());
+        }
+        return Err(SsrfError::BlockedHost {
+            host: normalized,
+            reason: "localhost hostname blocked",
+        });
+    }
+
+    // Catch IP literals with trailing dots (e.g. `127.0.0.1.`, `169.254.169.254.`).
+    if let Ok(ip) = IpAddr::from_str(&normalized) {
+        return validate_ip(ip, allow_local);
+    }
+
+    Ok(())
+}
+
+/// Extracts the raw host portion from a URL authority string BEFORE WHATWG normalization.
+fn extract_raw_authority_host(raw: &str) -> Option<&str> {
+    let after_scheme = raw.trim().split_once("://")?.1;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        return Some(&host_port[1..end]);
+    }
+    Some(host_port.split(':').next().unwrap_or(host_port))
+}
+
+fn is_canonical_ipv4_dotted_quad(raw_host: &str) -> bool {
+    let stripped = raw_host.trim_end_matches('.');
+    let mut parts = stripped.split('.');
+    let mut count = 0usize;
+    for part in parts.by_ref() {
+        count += 1;
+        if count > 4 || part.is_empty() || part.len() > 3 {
+            return false;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        // Reject octal / leading-zero octets (e.g. `0177.0.0.1`).
+        if part.len() > 1 && part.starts_with('0') {
+            return false;
+        }
+        if part.parse::<u8>().is_err() {
+            return false;
+        }
+    }
+    count == 4
+}
+
 /// Validates URL scheme and userinfo before DNS resolution.
 pub fn validate_url_syntax(url: &Url) -> Result<(), SsrfError> {
     match url.scheme() {
@@ -235,67 +323,97 @@ pub fn validate_url_syntax(url: &Url) -> Result<(), SsrfError> {
     Ok(())
 }
 
-/// Resolves DNS explicitly, validates every returned IP against SSRF rules,
-/// and builds a redirect-disabled `reqwest::Client` pinned to the validated socket addresses.
-pub async fn resolve_and_build_client(
-    url: &Url,
-    allow_local: bool,
-    connect_timeout: Duration,
-    request_timeout: Duration,
-) -> Result<Client, SsrfError> {
-    validate_url_syntax(url)?;
+/// Validates a raw URL string against SSRF rules including non-canonical/obfuscated IPv4
+/// forms (decimal `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`, shorthand `127.1`),
+/// trailing dots, metadata hostnames, and blocked IP ranges.
+pub fn validate_upstream_url_str(raw: &str, allow_local: bool) -> Result<Url, SsrfError> {
+    let url = Url::parse(raw.trim()).map_err(|e| SsrfError::InvalidUrl(e.to_string()))?;
+    validate_url_syntax(&url)?;
 
-    let port = url.port_or_known_default().ok_or(SsrfError::MissingHost)?;
-    let host = url.host().ok_or(SsrfError::MissingHost)?;
+    let raw_host = extract_raw_authority_host(raw).ok_or(SsrfError::MissingHost)?;
+    let raw_host_clean = raw_host.trim_end_matches('.').to_ascii_lowercase();
 
-    let (domain_to_pin, socket_addrs): (Option<String>, Vec<SocketAddr>) = match host {
+    match url.host().ok_or(SsrfError::MissingHost)? {
         Host::Ipv4(v4) => {
-            let ip = IpAddr::V4(v4);
-            validate_ip(ip, allow_local)?;
-            (None, vec![SocketAddr::new(ip, port)])
+            if !is_canonical_ipv4_dotted_quad(&raw_host_clean) {
+                return Err(SsrfError::ObfuscatedIp(raw_host_clean));
+            }
+            validate_ip(IpAddr::V4(v4), allow_local)?;
         }
         Host::Ipv6(v6) => {
-            let ip = IpAddr::V6(v6);
-            validate_ip(ip, allow_local)?;
-            (None, vec![SocketAddr::new(ip, port)])
+            validate_ip(IpAddr::V6(v6), allow_local)?;
         }
         Host::Domain(domain) => {
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+            validate_hostname(domain, allow_local)?;
+        }
+    }
+
+    Ok(url)
+}
+
+/// Custom DNS resolver attached to the pooled `reqwest::Client`.
+/// Validates EVERY resolved IP address against SSRF deny-lists before connection establishment,
+/// defending against DNS rebinding and dual-homed private/metadata records.
+#[derive(Debug, Clone)]
+struct SsrfDnsResolver {
+    allow_local: bool,
+}
+
+impl Resolve for SsrfDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_local = self.allow_local;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if let Err(err) = validate_hostname(&host, allow_local) {
+                return Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            let lookup_host = host.trim_end_matches('.');
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((lookup_host, 0))
                 .await
-                .map_err(|e| SsrfError::DnsResolutionFailed {
-                    host: domain.to_owned(),
-                    reason: e.to_string(),
+                .map_err(|e| {
+                    Box::new(SsrfError::DnsResolutionFailed {
+                        host: host.clone(),
+                        reason: e.to_string(),
+                    }) as Box<dyn std::error::Error + Send + Sync>
                 })?
                 .collect();
 
             if resolved.is_empty() {
-                return Err(SsrfError::NoAddresses(domain.to_owned()));
+                return Err(Box::new(SsrfError::NoAddresses(host))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
-            for addr in &resolved {
-                validate_ip(addr.ip(), allow_local)?;
-            }
-            (Some(domain.to_owned()), resolved)
-        }
-    };
 
-    let mut builder = Client::builder()
+            for addr in &resolved {
+                if let Err(err) = validate_ip(addr.ip(), allow_local) {
+                    return Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Builds a shared, pooled, redirect-disabled `reqwest::Client` protected by [`SsrfDnsResolver`].
+pub fn build_ssrf_client(
+    allow_local: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client, SsrfError> {
+    Client::builder()
         .redirect(Policy::none())
         .connect_timeout(connect_timeout)
-        .timeout(request_timeout);
-
-    if let Some(domain) = domain_to_pin {
-        builder = builder.resolve_to_addrs(&domain, &socket_addrs);
-    }
-
-    builder
+        .timeout(request_timeout)
+        .pool_max_idle_per_host(64)
+        .dns_resolver(Arc::new(SsrfDnsResolver { allow_local }))
         .build()
         .map_err(|e| SsrfError::ClientBuild(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
     use super::*;
 
     #[test]
@@ -337,7 +455,56 @@ mod tests {
     }
 
     #[test]
-    fn allows_public_ips_and_blocks_non_http_schemes() {
+    fn blocks_obfuscated_ips_trailing_dots_metadata_hosts_and_schemes() {
+        let blocked_urls = [
+            "http://2130706433/secret",
+            "http://0x7f000001/secret",
+            "http://0177.0.0.1/secret",
+            "http://127.1/secret",
+            "http://127.0.0.1./secret",
+            "http://169.254.169.254./latest/meta-data/",
+            "http://localhost./api",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/admin",
+            "http://[::1]/admin",
+            "http://0.0.0.0/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379",
+            "ftp://example.com/file",
+            "http://user:pass@example.com/",
+        ];
+
+        for raw in blocked_urls {
+            assert!(
+                validate_upstream_url_str(raw, false).is_err(),
+                "expected {raw} to be blocked in default mode"
+            );
+        }
+
+        // Obfuscated IPv4 and metadata hosts remain blocked even when allow_local=true.
+        for raw in [
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://169.254.169.254./latest/meta-data/",
+            "http://metadata.google.internal./",
+        ] {
+            assert!(
+                validate_upstream_url_str(raw, true).is_err(),
+                "expected {raw} to remain blocked even when allow_local=true"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_public_ips_and_canonical_local_when_enabled() {
         let allowed = [
             "1.1.1.1",
             "8.8.8.8",
@@ -352,22 +519,15 @@ mod tests {
             );
         }
 
-        assert!(validate_url_syntax(&Url::parse("file:///etc/passwd").unwrap()).is_err());
-        assert!(validate_url_syntax(&Url::parse("gopher://1.1.1.1:70/").unwrap()).is_err());
-        assert!(validate_url_syntax(&Url::parse("ftp://example.com/file").unwrap()).is_err());
-        assert!(
-            validate_url_syntax(&Url::parse("http://user:pass@example.com/").unwrap()).is_err()
-        );
-        assert!(validate_url_syntax(&Url::parse("https://example.com/api").unwrap()).is_ok());
-    }
-
-    #[test]
-    fn allow_local_permits_only_loopback_and_still_blocks_metadata_and_private() {
+        assert!(validate_upstream_url_str("https://example.com/api", false).is_ok());
+        assert!(validate_upstream_url_str("http://127.0.0.1:19090/mcp", true).is_ok());
+        assert!(validate_upstream_url_str("http://[::1]:19090/mcp", true).is_ok());
+        assert!(validate_upstream_url_str("http://localhost:19090/mcp", true).is_ok());
         assert!(validate_ip(IpAddr::from_str("127.0.0.1").unwrap(), true).is_ok());
         assert!(validate_ip(IpAddr::from_str("::1").unwrap(), true).is_ok());
         assert!(validate_ip(IpAddr::from_str("::ffff:127.0.0.1").unwrap(), true).is_ok());
 
-        // Metadata and RFC1918 remain blocked even when allow_local=true
+        // Metadata and RFC1918 remain blocked even when allow_local=true.
         assert!(validate_ip(IpAddr::from_str("169.254.169.254").unwrap(), true).is_err());
         assert!(validate_ip(IpAddr::from_str("10.0.0.1").unwrap(), true).is_err());
         assert!(validate_ip(IpAddr::from_str("172.16.0.1").unwrap(), true).is_err());

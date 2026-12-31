@@ -33,6 +33,9 @@ pub struct ProxyConfig {
     pub upstream_timeout_secs: u64,
     pub upstream_connect_timeout_secs: u64,
     pub rpc_timeout_secs: u64,
+    pub http_header_read_timeout_secs: u64,
+    pub http_request_timeout_secs: u64,
+    pub route_cache_ttl_ms: u64,
     pub stream_key: String,
 }
 
@@ -57,6 +60,12 @@ impl fmt::Debug for ProxyConfig {
                 &self.upstream_connect_timeout_secs,
             )
             .field("rpc_timeout_secs", &self.rpc_timeout_secs)
+            .field(
+                "http_header_read_timeout_secs",
+                &self.http_header_read_timeout_secs,
+            )
+            .field("http_request_timeout_secs", &self.http_request_timeout_secs)
+            .field("route_cache_ttl_ms", &self.route_cache_ttl_ms)
             .field("stream_key", &self.stream_key)
             .finish()
     }
@@ -158,6 +167,9 @@ impl ProxyConfig {
             upstream_timeout_secs: parse_u64("UPSTREAM_TIMEOUT_SECS", 25)?,
             upstream_connect_timeout_secs: parse_u64("UPSTREAM_CONNECT_TIMEOUT_SECS", 5)?,
             rpc_timeout_secs: parse_u64("RPC_TIMEOUT_SECS", 10)?,
+            http_header_read_timeout_secs: parse_u64("PROXY_HEADER_READ_TIMEOUT_SECS", 10)?,
+            http_request_timeout_secs: parse_u64("PROXY_REQUEST_TIMEOUT_SECS", 35)?,
+            route_cache_ttl_ms: parse_u64("PAY402_ROUTE_CACHE_TTL_MS", 2_000)?,
             stream_key: parse_or("SETTLEMENT_STREAM_KEY", "stream:settlements"),
         })
     }

@@ -1,11 +1,6 @@
 import { NextResponse } from "next/server";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
-const SIMPLE_FORM_CONTENT_TYPES = [
-  "application/x-www-form-urlencoded",
-  "multipart/form-data",
-  "text/plain",
-];
 
 function extractRequestHost(request: Request): string | null {
   const host = request.headers.get("host")?.trim();
@@ -76,15 +71,8 @@ export function verifyCsrfOrigin(
     return { ok: true };
   }
 
-  // Neither Origin nor Referer present: block browser simple form content types.
-  const contentType = request.headers.get("content-type")?.trim().toLowerCase() ?? "";
-  for (const formType of SIMPLE_FORM_CONTENT_TYPES) {
-    if (contentType.startsWith(formType)) {
-      return { ok: false, reason: "missing Origin header on form submission" };
-    }
-  }
-
-  return { ok: true };
+  // Fail-closed: every mutating request must carry a valid same-origin Origin or Referer.
+  return { ok: false, reason: "missing Origin or Referer header on mutating request" };
 }
 
 export function assertCsrf(request: Request): NextResponse | null {

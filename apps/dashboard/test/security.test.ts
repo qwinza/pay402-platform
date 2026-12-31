@@ -59,6 +59,15 @@ describe("csrf.ts origin protection", () => {
       },
     });
     expect(verifyCsrfOrigin(formNoOrigin).ok).toBe(false);
+
+    const jsonNoOrigin = new Request("http://127.0.0.1:3000/api/routes", {
+      method: "POST",
+      headers: {
+        Host: "127.0.0.1:3000",
+        "Content-Type": "application/json",
+      },
+    });
+    expect(verifyCsrfOrigin(jsonNoOrigin).ok).toBe(false);
   });
 });
 

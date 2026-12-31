@@ -12,6 +12,13 @@ node_modules/
 packages/sdk-ts/dist/
 apps/dashboard/.next/
 apps/dashboard/next-env.d.ts
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# Load test outputs
+tests/load/last-run-summary.json
+tests/load/k6-summary*.json
+tests/load/prepared-payments.json
 
 # Python
 .venv/

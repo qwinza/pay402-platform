@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::error::Error as StdError;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -7,10 +8,11 @@ use pay402_core::{
     HEADER_AGENT_POLICY_KEY, HEADER_PAYMENT, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE,
 };
 use reqwest::header::HeaderMap as ReqHeaderMap;
+use reqwest::Client;
 use thiserror::Error;
 use url::Url;
 
-use crate::ssrf::{resolve_and_build_client, SsrfError};
+use crate::ssrf::{validate_upstream_url_str, SsrfError};
 
 /// Maximum incoming request body size (2 MiB).
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -52,14 +54,14 @@ pub struct UpstreamResponse {
 }
 
 /// Safely joins an optional relative path and query string onto `base_upstream`,
-/// guaranteeing scheme, host, and port cannot be overridden.
+/// guaranteeing scheme, host, and port cannot be overridden and rejecting obfuscated/blocked hosts.
 pub fn build_target_url(
     base_upstream: &str,
     rest_path: Option<&str>,
     query: Option<&str>,
+    allow_local_upstream: bool,
 ) -> Result<Url, ForwardError> {
-    let base =
-        Url::parse(base_upstream).map_err(|e| ForwardError::InvalidUpstreamUrl(e.to_string()))?;
+    let base = validate_upstream_url_str(base_upstream, allow_local_upstream)?;
 
     let mut target = base.clone();
     if let Some(rest) = rest_path {
@@ -194,7 +196,48 @@ fn sanitize_response_headers(incoming: &ReqHeaderMap) -> HeaderMap {
     out
 }
 
+fn extract_ssrf_error(err: &reqwest::Error) -> Option<SsrfError> {
+    let mut cursor: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = cursor {
+        if let Some(ssrf) = source.downcast_ref::<SsrfError>() {
+            return Some(ssrf.clone());
+        }
+        cursor = source.source();
+    }
+    None
+}
+
+fn validate_redirect_location(
+    base_url: &Url,
+    status: StatusCode,
+    headers: &HeaderMap,
+    allow_local_upstream: bool,
+) -> Result<(), ForwardError> {
+    if !status.is_redirection() {
+        return Ok(());
+    }
+    let Some(loc_val) = headers.get("location") else {
+        return Ok(());
+    };
+    let Ok(loc_str) = loc_val.to_str() else {
+        return Err(ForwardError::SsrfBlocked(SsrfError::InvalidUrl(
+            "non-UTF8 redirect Location header".to_owned(),
+        )));
+    };
+    let resolved = if loc_str.contains("://") {
+        loc_str.trim().to_owned()
+    } else {
+        base_url
+            .join(loc_str.trim())
+            .map_err(|e| ForwardError::SsrfBlocked(SsrfError::InvalidUrl(e.to_string())))?
+            .to_string()
+    };
+    validate_upstream_url_str(&resolved, allow_local_upstream)?;
+    Ok(())
+}
+
 pub struct ForwardParams<'a> {
+    pub http_client: &'a Client,
     pub target_url: &'a Url,
     pub method: &'a Method,
     pub incoming_headers: &'a HeaderMap,
@@ -202,19 +245,13 @@ pub struct ForwardParams<'a> {
     pub request_id_header: &'a str,
     pub verified_payer: Option<&'a str>,
     pub allow_local_upstream: bool,
-    pub connect_timeout: Duration,
     pub request_timeout: Duration,
 }
 
-/// Forwards a sanitized HTTP request through the SSRF-guarded, IP-pinned client.
+/// Forwards a sanitized HTTP request through the pooled, redirect-disabled, DNS-validated client.
 pub async fn forward_request(params: ForwardParams<'_>) -> Result<UpstreamResponse, ForwardError> {
-    let client = resolve_and_build_client(
-        params.target_url,
-        params.allow_local_upstream,
-        params.connect_timeout,
-        params.request_timeout,
-    )
-    .await?;
+    // Re-validate literal URL syntax and IP/hostname invariants prior to dispatch.
+    validate_upstream_url_str(params.target_url.as_str(), params.allow_local_upstream)?;
 
     let req_method = reqwest::Method::from_bytes(params.method.as_str().as_bytes())
         .map_err(|e| ForwardError::Transport(e.to_string()))?;
@@ -224,15 +261,19 @@ pub async fn forward_request(params: ForwardParams<'_>) -> Result<UpstreamRespon
         params.verified_payer,
     );
 
-    let mut req = client
+    let mut req = params
+        .http_client
         .request(req_method, params.target_url.clone())
+        .timeout(params.request_timeout)
         .headers(sanitized_headers);
     if !params.body.is_empty() {
         req = req.body(params.body);
     }
 
     let resp = req.send().await.map_err(|e| {
-        if e.is_timeout() {
+        if let Some(ssrf) = extract_ssrf_error(&e) {
+            ForwardError::SsrfBlocked(ssrf)
+        } else if e.is_timeout() {
             ForwardError::Timeout
         } else {
             ForwardError::Transport(e.to_string())
@@ -241,6 +282,15 @@ pub async fn forward_request(params: ForwardParams<'_>) -> Result<UpstreamRespon
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let headers = sanitize_response_headers(resp.headers());
+
+    // Defense-in-depth: proxy never follows redirects (Policy::none()), and also refuses to
+    // pass through any 3xx redirect pointing to an SSRF-blocked target (e.g. IMDS).
+    validate_redirect_location(
+        params.target_url,
+        status,
+        &headers,
+        params.allow_local_upstream,
+    )?;
 
     if let Some(len) = resp.content_length() {
         if len > MAX_RESPONSE_BYTES as u64 {
@@ -268,6 +318,9 @@ pub async fn forward_request(params: ForwardParams<'_>) -> Result<UpstreamRespon
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssrf::build_ssrf_client;
+    use axum::routing::any;
+    use axum::Router;
 
     #[test]
     fn sanitize_strips_sensitive_and_hop_by_hop_and_forged_headers() {
@@ -306,13 +359,65 @@ mod tests {
     }
 
     #[test]
-    fn build_target_url_rejects_traversal() {
-        let err =
-            build_target_url("https://api.example.com/v1", Some("../admin"), None).unwrap_err();
+    fn build_target_url_rejects_traversal_and_obfuscated_ssrf() {
+        let err = build_target_url("https://api.example.com/v1", Some("../admin"), None, false)
+            .unwrap_err();
         assert!(matches!(err, ForwardError::InvalidUpstreamUrl(_)));
 
-        let ok = build_target_url("https://api.example.com/v1", Some("items/42"), Some("a=1"))
-            .expect("valid join");
+        let ssrf_err = build_target_url("http://2130706433/admin", None, None, true).unwrap_err();
+        assert!(matches!(ssrf_err, ForwardError::SsrfBlocked(_)));
+
+        let ok = build_target_url(
+            "https://api.example.com/v1",
+            Some("items/42"),
+            Some("a=1"),
+            false,
+        )
+        .expect("valid join");
         assert_eq!(ok.as_str(), "https://api.example.com/v1/items/42?a=1");
+    }
+
+    #[tokio::test]
+    async fn redirect_302_to_metadata_ip_is_blocked_without_following() {
+        let app = Router::new().route(
+            "/redirect-ssrf",
+            any(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(
+                        axum::http::header::LOCATION,
+                        "http://169.254.169.254/latest/meta-data/",
+                    )],
+                    "redirecting",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_ssrf_client(true, Duration::from_secs(2), Duration::from_secs(5))
+            .expect("build client");
+        let target = Url::parse(&format!("http://{addr}/redirect-ssrf")).expect("url");
+        let err = forward_request(ForwardParams {
+            http_client: &client,
+            target_url: &target,
+            method: &Method::GET,
+            incoming_headers: &HeaderMap::new(),
+            body: Bytes::new(),
+            request_id_header: "req_test",
+            verified_payer: None,
+            allow_local_upstream: true,
+            request_timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap_err();
+
+        server.abort();
+        assert!(matches!(err, ForwardError::SsrfBlocked(_)), "got {err:?}");
     }
 }
