@@ -255,19 +255,24 @@ if ! kill -0 "$SETTLER_PID" 2>/dev/null; then
     exit 1
 fi
 
+sync_anvil_time() {
+    local now_ts anvil_ts_hex anvil_ts
+    now_ts="$(date +%s)"
+    anvil_ts_hex="$(curl -sf -X POST "$RPC_URL" -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}' \
+        | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.result.timestamp);')"
+    anvil_ts=$((anvil_ts_hex))
+    if (( now_ts > anvil_ts )); then
+        curl -sf -X POST "$RPC_URL" -H 'Content-Type: application/json' \
+            -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"evm_setNextBlockTimestamp\",\"params\":[${now_ts}]}" >/dev/null
+        curl -sf -X POST "$RPC_URL" -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":3,"method":"evm_mine","params":[]}' >/dev/null
+        echo "Synced Anvil block.timestamp from ${anvil_ts} to ${now_ts}"
+    fi
+}
+
 echo "=== [6/7] Syncing Anvil timestamp & running all 8 E2E Phase 3 scenarios ==="
-NOW_TS="$(date +%s)"
-ANVIL_TS_HEX="$(curl -sf -X POST "$RPC_URL" -H 'Content-Type: application/json' \
-    -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}' \
-    | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.result.timestamp);')"
-ANVIL_TS=$((ANVIL_TS_HEX))
-if (( NOW_TS > ANVIL_TS )); then
-    curl -sf -X POST "$RPC_URL" -H 'Content-Type: application/json' \
-        -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"evm_setNextBlockTimestamp\",\"params\":[${NOW_TS}]}" >/dev/null
-    curl -sf -X POST "$RPC_URL" -H 'Content-Type: application/json' \
-        -d '{"jsonrpc":"2.0","id":3,"method":"evm_mine","params":[]}' >/dev/null
-    echo "Synced Anvil block.timestamp from ${ANVIL_TS} to ${NOW_TS}"
-fi
+sync_anvil_time
 
 export E2E_PROXY_URL="http://${PROXY_ADDR}"
 export E2E_PAYER_PRIVATE_KEY="$ANVIL_PAYER_PK"
@@ -280,6 +285,7 @@ SPLITTER_START="$(balance_of "$USDC_ADDR" "$SPLITTER_ADDR")"
 echo "Initial Anvil balances: payer=${PAYER_START} provider=${PROVIDER_START} treasury=${TREASURY_START} splitter=${SPLITTER_START}"
 
 # Scenario 1: Python SDK REST + MCP
+sync_anvil_time
 S1_OUT="$("$PYTHON_BIN" tests/scripts/e2e_phase3_driver.py s1)"
 for lid in $(echo "$S1_OUT" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.rest_ledger_id, d.mcp_ledger_id);'); do
     wait_settled "$lid"
@@ -287,6 +293,7 @@ done
 echo "[PASS] Scenario 1 (Python SDK REST + MCP): ${S1_OUT}"
 
 # Scenario 2: TypeScript SDK REST + MCP
+sync_anvil_time
 S2_OUT="$(node tests/scripts/e2e_phase3_ts_driver.mjs s2)"
 for lid in $(echo "$S2_OUT" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.rest_ledger_id, d.mcp_ledger_id);'); do
     wait_settled "$lid"
@@ -294,6 +301,7 @@ done
 echo "[PASS] Scenario 2 (TypeScript SDK REST + MCP): ${S2_OUT}"
 
 # Scenario 3: Atomic Concurrency / TOCTOU Race Test (20 parallel -> exactly 2 OK, 18 blocked)
+sync_anvil_time
 S3_OUT="$("$PYTHON_BIN" tests/scripts/e2e_phase3_driver.py s3)"
 for lid in $(echo "$S3_OUT" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.ledger_ids.join(" "));'); do
     wait_settled "$lid"
@@ -303,6 +311,7 @@ test "$RACE_DAILY" = "2000000"
 echo "[PASS] Scenario 3 (Atomic 20-Way TOCTOU Race): ${S3_OUT} redis_daily=${RACE_DAILY}"
 
 # Scenario 4: Loop Circuit Breaker
+sync_anvil_time
 S4_OUT="$("$PYTHON_BIN" tests/scripts/e2e_phase3_driver.py s4)"
 for lid in $(echo "$S4_OUT" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.ledger_ids.join(" "));'); do
     wait_settled "$lid"

@@ -18,7 +18,7 @@ DETECT_FOUNDRY = \
 		FOUNDRY_BIN="$$(dirname "$$(command -v forge)")"; \
 	fi
 
-.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3
+.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3 dashboard-check dashboard-test dashboard-build e2e-phase4
 
 infra-up:
 	docker compose -f $(COMPOSE_FILE) up -d --wait
@@ -143,17 +143,35 @@ sdk-python-test:
 sdk-ts-test:
 	@set -e; \
 	cd packages/sdk-ts && \
-	if [ -f package-lock.json ]; then \
+	if [ -f package-lock.json ] || ! command -v pnpm >/dev/null 2>&1; then \
 		if [ ! -d node_modules ]; then npm install --no-audit --no-fund; fi; \
 		npm run typecheck && npm test && npm run build; \
-	elif command -v pnpm >/dev/null 2>&1 && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm --version >/dev/null 2>&1; then \
+	else \
 		if [ ! -d node_modules ]; then pnpm install --no-frozen-lockfile; fi; \
 		pnpm typecheck && pnpm test && pnpm build; \
-	else \
-		if [ ! -d node_modules ]; then npm install --no-audit --no-fund; fi; \
-		npm run typecheck && npm test && npm run build; \
 	fi
 
 e2e-phase3:
 	bash tests/scripts/e2e-phase3.sh
+
+dashboard-check:
+	@set -e; \
+	cd apps/dashboard && \
+	if [ ! -d node_modules ]; then npm install --no-audit --no-fund; fi && \
+	npm run typecheck
+
+dashboard-test:
+	@set -e; \
+	cd apps/dashboard && \
+	if [ ! -d node_modules ]; then npm install --no-audit --no-fund; fi && \
+	npm test
+
+dashboard-build:
+	@set -e; \
+	cd apps/dashboard && \
+	if [ ! -d node_modules ]; then npm install --no-audit --no-fund; fi && \
+	npm run build
+
+e2e-phase4:
+	bash tests/scripts/e2e-phase4.sh
 

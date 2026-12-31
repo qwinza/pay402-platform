@@ -6,10 +6,12 @@
 # Rust build artifacts
 target/
 
-# Node / pnpm
+# Node / pnpm / Next.js
 node_modules/
 .pnpm-store/
 packages/sdk-ts/dist/
+apps/dashboard/.next/
+apps/dashboard/next-env.d.ts
 
 # Python
 .venv/
