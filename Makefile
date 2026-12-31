@@ -1,0 +1,127 @@
+COMPOSE_FILE := infra/docker-compose.yml
+POSTGRES_USER ?= pay402
+POSTGRES_DB ?= pay402_dev
+ANVIL_RPC_URL ?= http://127.0.0.1:8545
+ANVIL_DOCKER_NETWORK ?= infra_default
+ANVIL_DOCKER_RPC_URL ?= http://pay402-anvil:8545
+FOUNDRY_IMAGE ?= ghcr.io/foundry-rs/foundry:latest
+FOUNDRY_SVM_VOLUME ?= pay402_foundry_svm
+SLITHER_VENV ?= $(HOME)/.local/share/pay402-slither-venv
+DEFAULT_ANVIL_TREASURY ?= 0x70997970C51812dc3A010C7d01b50e0d17dc79C8
+
+# Detect genuine Foundry `forge` (avoids colliding with Laravel Forge CLI on PATH).
+DETECT_FOUNDRY = \
+	FOUNDRY_BIN=""; \
+	if [ -x "$(HOME)/.foundry/bin/forge" ] && "$(HOME)/.foundry/bin/forge" --version 2>/dev/null | grep -qi "forge Version"; then \
+		FOUNDRY_BIN="$(HOME)/.foundry/bin"; \
+	elif command -v forge >/dev/null 2>&1 && forge --version 2>/dev/null | grep -qi "forge Version"; then \
+		FOUNDRY_BIN="$$(dirname "$$(command -v forge)")"; \
+	fi
+
+.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local
+
+infra-up:
+	docker compose -f $(COMPOSE_FILE) up -d --wait
+	docker compose -f $(COMPOSE_FILE) ps
+
+infra-down:
+	docker compose -f $(COMPOSE_FILE) down
+
+migrate:
+	docker compose -f $(COMPOSE_FILE) exec -T postgres \
+		psql -v ON_ERROR_STOP=1 -U $(POSTGRES_USER) -d $(POSTGRES_DB) \
+		< infra/migrations/0001_init.sql
+
+check:
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
+
+test:
+	cargo test --workspace
+
+contracts-build:
+	@set -e; $(DETECT_FOUNDRY); \
+	if [ -n "$$FOUNDRY_BIN" ]; then \
+		cd contracts && "$$FOUNDRY_BIN/forge" build --sizes; \
+	else \
+		docker run --rm --entrypoint "" -v "$(CURDIR)/contracts:/work" -v "$(FOUNDRY_SVM_VOLUME):/home/foundry/.svm" -w /work $(FOUNDRY_IMAGE) forge build --sizes; \
+	fi
+
+contracts-test:
+	@set -e; $(DETECT_FOUNDRY); \
+	if [ -n "$$FOUNDRY_BIN" ]; then \
+		cd contracts && "$$FOUNDRY_BIN/forge" test -vvv; \
+	else \
+		docker run --rm --entrypoint "" -v "$(CURDIR)/contracts:/work" -v "$(FOUNDRY_SVM_VOLUME):/home/foundry/.svm" -w /work $(FOUNDRY_IMAGE) forge test -vvv; \
+	fi
+
+contracts-slither:
+	@set -e; \
+	if [ -x "$(SLITHER_VENV)/bin/slither" ]; then \
+		SLITHER_BIN="$(SLITHER_VENV)/bin/slither"; \
+		EXTRA_PATH="$(SLITHER_VENV)/bin"; \
+	elif command -v slither >/dev/null 2>&1; then \
+		SLITHER_BIN="$$(command -v slither)"; \
+		EXTRA_PATH=""; \
+	else \
+		echo "ERROR: slither not found. Install into $(SLITHER_VENV) or PATH." >&2; \
+		exit 1; \
+	fi; \
+	$(DETECT_FOUNDRY); \
+	SHIM_DIR=""; \
+	cleanup() { if [ -n "$$SHIM_DIR" ]; then rm -rf "$$SHIM_DIR"; fi; }; \
+	trap cleanup EXIT; \
+	if [ -n "$$FOUNDRY_BIN" ]; then \
+		PATH="$$FOUNDRY_BIN:$${EXTRA_PATH:+$$EXTRA_PATH:}$$PATH"; \
+	else \
+		SHIM_DIR="$$(mktemp -d)"; \
+		printf '#!/bin/sh\nexec docker run --rm --entrypoint forge -v "%s:%s" -v "%s:/home/foundry/.svm" -w "%s" "%s" "$$@"\n' \
+			"$(CURDIR)/contracts" "$(CURDIR)/contracts" "$(FOUNDRY_SVM_VOLUME)" "$(CURDIR)/contracts" "$(FOUNDRY_IMAGE)" \
+			> "$$SHIM_DIR/forge"; \
+		chmod +x "$$SHIM_DIR/forge"; \
+		PATH="$$SHIM_DIR:$${EXTRA_PATH:+$$EXTRA_PATH:}$$PATH"; \
+	fi; \
+	export PATH; \
+	cd contracts && "$$SLITHER_BIN" . \
+		--filter-paths "lib/|test/|script/" \
+		--exclude-dependencies \
+		--fail-medium
+
+contracts-deploy-local:
+	@set -e; $(DETECT_FOUNDRY); \
+	if [ -n "$$FOUNDRY_BIN" ]; then \
+		OUT=$$(cd contracts && "$$FOUNDRY_BIN/forge" script script/DeployLocalAnvil.s.sol:DeployLocalAnvil \
+			--rpc-url "$(ANVIL_RPC_URL)" --broadcast 2>&1); \
+		echo "$$OUT"; \
+		USDC_ADDR=$$(echo "$$OUT" | awk '/MockUSDC:/ {print $$NF}' | tail -n 1); \
+		SPLITTER_ADDR=$$(echo "$$OUT" | awk '/PaymentSplitter:/ {print $$NF}' | tail -n 1); \
+		CAST_CMD="$$FOUNDRY_BIN/cast"; \
+		RPC_CHECK="$(ANVIL_RPC_URL)"; \
+	else \
+		OUT=$$(docker run --rm --network "$(ANVIL_DOCKER_NETWORK)" --entrypoint "" \
+			-v "$(CURDIR)/contracts:/work" -v "$(FOUNDRY_SVM_VOLUME):/home/foundry/.svm" -w /work $(FOUNDRY_IMAGE) \
+			forge script script/DeployLocalAnvil.s.sol:DeployLocalAnvil \
+			--rpc-url "$(ANVIL_DOCKER_RPC_URL)" --broadcast 2>&1); \
+		echo "$$OUT"; \
+		USDC_ADDR=$$(echo "$$OUT" | awk '/MockUSDC:/ {print $$NF}' | tail -n 1); \
+		SPLITTER_ADDR=$$(echo "$$OUT" | awk '/PaymentSplitter:/ {print $$NF}' | tail -n 1); \
+		CAST_CMD="docker run --rm --network $(ANVIL_DOCKER_NETWORK) --entrypoint cast $(FOUNDRY_IMAGE)"; \
+		RPC_CHECK="$(ANVIL_DOCKER_RPC_URL)"; \
+	fi; \
+	if [ -z "$$USDC_ADDR" ] || [ -z "$$SPLITTER_ADDR" ]; then \
+		echo "ERROR: Could not parse deployed MockUSDC/PaymentSplitter addresses." >&2; \
+		exit 1; \
+	fi; \
+	echo "=== cast call verification ==="; \
+	MAX_FEE=$$($$CAST_CMD call "$$SPLITTER_ADDR" "MAX_FEE_BPS()(uint16)" --rpc-url "$$RPC_CHECK"); \
+	USDC_READ=$$($$CAST_CMD call "$$SPLITTER_ADDR" "USDC()(address)" --rpc-url "$$RPC_CHECK"); \
+	TREASURY_READ=$$($$CAST_CMD call "$$SPLITTER_ADDR" "treasury()(address)" --rpc-url "$$RPC_CHECK"); \
+	echo "MAX_FEE_BPS() = $$MAX_FEE"; \
+	echo "USDC()        = $$USDC_READ"; \
+	echo "treasury()    = $$TREASURY_READ"; \
+	test "$$MAX_FEE" = "500"; \
+	test "$$(echo "$$USDC_READ" | tr '[:upper:]' '[:lower:]')" = "$$(echo "$$USDC_ADDR" | tr '[:upper:]' '[:lower:]')"; \
+	EXPECTED_TREASURY="$${TREASURY_ADDRESS:-$(DEFAULT_ANVIL_TREASURY)}"; \
+	test "$$(echo "$$TREASURY_READ" | tr '[:upper:]' '[:lower:]')" = "$$(echo "$$EXPECTED_TREASURY" | tr '[:upper:]' '[:lower:]')"; \
+	echo "OK: Local Anvil deployment verified."
+

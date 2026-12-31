@@ -1,0 +1,55 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pay402-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pay402_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-pay402}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pay402_dev_password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pay402_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pay402} -d ${POSTGRES_DB:-pay402_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: pay402-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - pay402_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:latest
+    container_name: pay402-anvil
+    entrypoint: ["anvil"]
+    command: ["--host", "0.0.0.0", "--port", "8545", "--chain-id", "84532"]
+    ports:
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - pay402_anvildata:/home/foundry/.foundry
+    healthcheck:
+      test: ["CMD", "cast", "chain-id", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  pay402_pgdata:
+  pay402_redisdata:
+  pay402_anvildata:
+

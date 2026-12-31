@@ -1,0 +1,13 @@
+[package]
+name = "pay402-settler"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pay402-core = { path = "../../crates/pay402-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+

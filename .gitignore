@@ -1,0 +1,27 @@
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Rust build artifacts
+target/
+
+# Node / pnpm
+node_modules/
+.pnpm-store/
+
+# Foundry artifacts
+broadcast/
+cache/
+out/
+
+# Keys & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+
