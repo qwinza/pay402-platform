@@ -21,6 +21,7 @@ pub const HEADER_PAYMENT_REQUIRED: &str = "X-PAYMENT-REQUIRED";
 pub const HEADER_PAYMENT: &str = "X-PAYMENT";
 pub const HEADER_PAYMENT_RESPONSE: &str = "X-PAYMENT-RESPONSE";
 pub const HEADER_AGENT_POLICY_KEY: &str = "X-AGENT-POLICY-KEY";
+pub const HEADER_FIREWALL_DAILY_REMAINING: &str = "X-FIREWALL-DAILY-REMAINING";
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -136,6 +137,9 @@ pub enum ErrorCode {
     DailyBudgetExceeded,
     RateLimitExceeded,
     LoopDetected,
+    FirewallPolicyBlocked,
+    FirewallLoopDetected,
+    FirewallRpmExceeded,
     NonceReplayed,
     NonceReplayDetected,
     McpBatchUnsupported,
@@ -155,6 +159,8 @@ pub struct ErrorEnvelope {
     pub error_code: ErrorCode,
     pub message: String,
     pub request_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Event handed off from the data plane to the isolated settler worker.
@@ -322,15 +328,18 @@ mod tests {
             error_code: ErrorCode::McpBatchUnsupported,
             message: "batch arrays are rejected".to_owned(),
             request_id: Some(Uuid::nil()),
+            reason: None,
         };
         let val = serde_json::to_value(&envelope).expect("to_value");
         assert_eq!(val["errorCode"], "MCP_BATCH_UNSUPPORTED");
         assert!(val.get("requestId").is_some());
+        assert!(val.get("reason").is_none());
 
         let invalid = ErrorEnvelope {
             error_code: ErrorCode::PaymentInvalidProof,
             message: "bad sig".to_owned(),
             request_id: None,
+            reason: None,
         };
         assert_eq!(
             serde_json::to_value(&invalid).expect("to_value")["errorCode"],
@@ -341,10 +350,43 @@ mod tests {
             error_code: ErrorCode::NonceReplayDetected,
             message: "replay".to_owned(),
             request_id: None,
+            reason: None,
         };
         assert_eq!(
             serde_json::to_value(&replay).expect("to_value")["errorCode"],
             "NONCE_REPLAY_DETECTED"
+        );
+
+        let fw_blocked = ErrorEnvelope {
+            error_code: ErrorCode::FirewallPolicyBlocked,
+            message: "daily limit exceeded".to_owned(),
+            request_id: Some(Uuid::nil()),
+            reason: Some("DAILY_LIMIT_EXCEEDED".to_owned()),
+        };
+        let fw_val = serde_json::to_value(&fw_blocked).expect("to_value");
+        assert_eq!(fw_val["errorCode"], "FIREWALL_POLICY_BLOCKED");
+        assert_eq!(fw_val["reason"], "DAILY_LIMIT_EXCEEDED");
+
+        let fw_loop = ErrorEnvelope {
+            error_code: ErrorCode::FirewallLoopDetected,
+            message: "loop".to_owned(),
+            request_id: None,
+            reason: Some("LOOP_DETECTED".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&fw_loop).expect("to_value")["errorCode"],
+            "FIREWALL_LOOP_DETECTED"
+        );
+
+        let fw_rpm = ErrorEnvelope {
+            error_code: ErrorCode::FirewallRpmExceeded,
+            message: "rpm".to_owned(),
+            request_id: None,
+            reason: Some("RPM_LIMIT_EXCEEDED".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&fw_rpm).expect("to_value")["errorCode"],
+            "FIREWALL_RPM_EXCEEDED"
         );
 
         let resp = PaymentResponseHeader {

@@ -78,16 +78,32 @@ echo "Deployed MockUSDC=$USDC_ADDR PaymentSplitter=$SPLITTER_ADDR"
 echo "=== [3/6] Resetting E2E Redis keys & seeding PostgreSQL routes ==="
 docker compose -f infra/docker-compose.yml exec -T redis \
     redis-cli DEL stream:settlements stream:settlements:dlq >/dev/null
+docker compose -f infra/docker-compose.yml exec -T redis \
+    sh -c 'redis-cli --scan --pattern "fw:*" | xargs -r redis-cli DEL >/dev/null'
+
+PHASE2_POLICY_KEY_HASH="$(printf '%s' 'pk_live_super_secret_should_strip' | shasum -a 256 | awk '{print $1}')"
+ANVIL_PAYER_ADDR="0x90F79bf6EB2c4f870365E785982E1f101E93b906"
 
 docker compose -f infra/docker-compose.yml exec -T postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-pay402}" -d "${POSTGRES_DB:-pay402_dev}" <<SQL
 DELETE FROM settlement_events;
 DELETE FROM payment_ledger;
+DELETE FROM audit_events WHERE account_id IN (SELECT id FROM accounts WHERE email = 'e2e-phase2@pay402.local');
+DELETE FROM agent_policies WHERE name = 'e2e-phase2-policy';
 DELETE FROM paid_routes WHERE slug IN ('e2e-rest-paid', 'e2e-mcp-paid', 'e2e-rest-500');
 DELETE FROM accounts WHERE email = 'e2e-phase2@pay402.local';
 
 INSERT INTO accounts (email, payout_wallet)
 VALUES ('e2e-phase2@pay402.local', '${ANVIL_PROVIDER}');
+
+INSERT INTO agent_policies (
+    account_id, name, agent_wallet, policy_api_key_hash,
+    max_per_call_micro, daily_limit_micro, max_rpm, loop_threshold_10s,
+    allowed_route_slugs, is_frozen
+)
+SELECT id, 'e2e-phase2-policy', '${ANVIL_PAYER_ADDR}', '${PHASE2_POLICY_KEY_HASH}',
+       5000000, 50000000, 60, 20, ARRAY[]::TEXT[], FALSE
+FROM accounts WHERE email = 'e2e-phase2@pay402.local';
 
 INSERT INTO paid_routes (
     account_id, slug, protocol, upstream_url, http_method, path_pattern, mcp_tool_name,

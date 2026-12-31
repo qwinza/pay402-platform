@@ -173,11 +173,13 @@ pub fn sanitize_request_headers(
 
 fn sanitize_response_headers(incoming: &ReqHeaderMap) -> HeaderMap {
     let strip_payment_resp = HEADER_PAYMENT_RESPONSE.to_ascii_lowercase();
+    let strip_fw_remaining = pay402_core::HEADER_FIREWALL_DAILY_REMAINING.to_ascii_lowercase();
     let mut out = HeaderMap::new();
     for (name, value) in incoming {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "content-length"
             || lower == strip_payment_resp
+            || lower == strip_fw_remaining
             || HOP_BY_HOP_HEADERS.contains(&lower.as_str())
         {
             continue;

@@ -9,6 +9,14 @@ target/
 # Node / pnpm
 node_modules/
 .pnpm-store/
+packages/sdk-ts/dist/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
 
 # Foundry artifacts
 broadcast/

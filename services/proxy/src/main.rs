@@ -1,5 +1,6 @@
 mod config;
 mod db;
+mod firewall;
 mod forwarder;
 mod handlers;
 mod rpc;
@@ -92,6 +93,7 @@ async fn main() {
         chain_id = config.chain_id,
         network = %config.network,
         allow_local_upstream = config.allow_local_upstream,
+        require_agent_policy = config.require_agent_policy,
         "starting Pay402 reverse proxy"
     );
 

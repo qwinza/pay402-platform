@@ -29,6 +29,7 @@ pub struct ProxyConfig {
     pub eip712_name: String,
     pub eip712_version: String,
     pub allow_local_upstream: bool,
+    pub require_agent_policy: bool,
     pub upstream_timeout_secs: u64,
     pub upstream_connect_timeout_secs: u64,
     pub rpc_timeout_secs: u64,
@@ -49,6 +50,7 @@ impl fmt::Debug for ProxyConfig {
             .field("eip712_name", &self.eip712_name)
             .field("eip712_version", &self.eip712_version)
             .field("allow_local_upstream", &self.allow_local_upstream)
+            .field("require_agent_policy", &self.require_agent_policy)
             .field("upstream_timeout_secs", &self.upstream_timeout_secs)
             .field(
                 "upstream_connect_timeout_secs",
@@ -125,6 +127,13 @@ impl ProxyConfig {
             Some("true" | "1" | "yes")
         );
 
+        let require_agent_policy = matches!(
+            lookup("PAY402_REQUIRE_AGENT_POLICY")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("true" | "1" | "yes")
+        );
+
         let chain_id = parse_u64("CHAIN_ID", 84_532)?;
         if chain_id == 0 {
             return Err(ConfigError::InvalidVar {
@@ -145,6 +154,7 @@ impl ProxyConfig {
             eip712_name: parse_or("USDC_EIP712_NAME", DEFAULT_USDC_EIP712_NAME),
             eip712_version: parse_or("USDC_EIP712_VERSION", DEFAULT_USDC_EIP712_VERSION),
             allow_local_upstream,
+            require_agent_policy,
             upstream_timeout_secs: parse_u64("UPSTREAM_TIMEOUT_SECS", 25)?,
             upstream_connect_timeout_secs: parse_u64("UPSTREAM_CONNECT_TIMEOUT_SECS", 5)?,
             rpc_timeout_secs: parse_u64("RPC_TIMEOUT_SECS", 10)?,

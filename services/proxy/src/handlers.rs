@@ -13,17 +13,24 @@ use pay402_core::{
     encode_base64_json, verify_receive_with_authorization, ErrorCode, ErrorEnvelope,
     ExpectedAuthorization, McpParseError, McpRequestKind, MicroUsdc, PaymentProof,
     PaymentRequiredChallenge, PaymentResponseHeader, SettlementEvent, SettlementStatus,
-    HEADER_PAYMENT, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, PROTOCOL_VERSION,
+    HEADER_AGENT_POLICY_KEY, HEADER_FIREWALL_DAILY_REMAINING, HEADER_PAYMENT,
+    HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, PROTOCOL_VERSION,
 };
 use rand::RngCore;
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, Value as RedisValue};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
 use crate::config::ProxyConfig;
-use crate::db::{NewLedgerRow, PaidRouteRecord, ProxyDb};
+use crate::db::{AgentPolicyRecord, NewAuditEvent, NewLedgerRow, PaidRouteRecord, ProxyDb};
+use crate::firewall::{
+    constant_time_eq, run_reserve_and_check, run_rollback_daily_spend, sha256_policy_key,
+    unix_now_ms, utc_date_key, validate_static_policy, FirewallBlock, FirewallReservation,
+    ReserveCheckParams,
+};
 use crate::forwarder::{build_target_url, forward_request, ForwardError, ForwardParams};
 use crate::rpc::ReadOnlyRpcClient;
 
@@ -81,10 +88,21 @@ fn error_response(
     message: impl Into<String>,
     request_id: Option<Uuid>,
 ) -> Response {
+    error_response_with_reason(status, code, message, request_id, None)
+}
+
+fn error_response_with_reason(
+    status: StatusCode,
+    code: ErrorCode,
+    message: impl Into<String>,
+    request_id: Option<Uuid>,
+    reason: Option<&str>,
+) -> Response {
     let body = ErrorEnvelope {
         error_code: code,
         message: message.into(),
         request_id,
+        reason: reason.map(str::to_owned),
     };
     (status, Json(body)).into_response()
 }
@@ -99,6 +117,115 @@ fn extract_payment_header(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty())
+}
+
+/// Extracts `X-AGENT-POLICY-KEY` without ever logging its raw value.
+fn extract_policy_key_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(HEADER_AGENT_POLICY_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+async fn lookup_policy_constant_time(
+    db: &ProxyDb,
+    raw_key: &str,
+) -> Result<Option<AgentPolicyRecord>, sqlx::Error> {
+    let key_hash = sha256_policy_key(raw_key);
+    let found = db.find_policy_by_key_hash(&key_hash).await?;
+    Ok(found.filter(|policy| {
+        constant_time_eq(
+            policy.policy_api_key_hash.to_ascii_lowercase().as_bytes(),
+            key_hash.as_bytes(),
+        )
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_firewall_block(
+    db: &ProxyDb,
+    route: &PaidRouteRecord,
+    policy_id: Option<Uuid>,
+    payer_wallet: Option<&str>,
+    payee_wallet: &str,
+    nonce_hex: Option<&str>,
+    request_hash_hex: &str,
+    amount: MicroUsdc,
+    fee_amount: MicroUsdc,
+    request_id: Uuid,
+    reason: &str,
+) {
+    let metadata = json!({
+        "policy_id": policy_id,
+        "route_slug": route.slug,
+        "reason": reason,
+        "request_id": request_id,
+        "payer_wallet": payer_wallet,
+        "amount_micro_usdc": amount.as_u64(),
+    });
+
+    let audit = NewAuditEvent {
+        account_id: Some(route.account_id),
+        actor_type: "firewall",
+        event_type: "firewall_blocked",
+        metadata,
+    };
+
+    if let Err(err) = db.insert_audit_event(&audit).await {
+        tracing::error!(%request_id, %reason, error = %err, "failed to record firewall audit event");
+    }
+
+    if let Some(nonce) = nonce_hex {
+        let ledger_row = NewLedgerRow {
+            id: Uuid::new_v4(),
+            request_id,
+            route_id: route.id,
+            policy_id,
+            payer_wallet: payer_wallet.unwrap_or_default().to_owned(),
+            payee_wallet: payee_wallet.to_owned(),
+            nonce: nonce.to_owned(),
+            request_hash: request_hash_hex.to_owned(),
+            network: route.network.clone(),
+            amount_micro_usdc: amount,
+            fee_micro_usdc: fee_amount,
+            status: "blocked_firewall",
+            block_reason: Some(reason.to_owned()),
+            upstream_status: None,
+            latency_ms: 0,
+        };
+        if let Err(err) = db.insert_blocked_ledger(&ledger_row).await {
+            tracing::error!(%request_id, %reason, error = %err, "failed to record blocked_firewall ledger row");
+        }
+    }
+}
+
+async fn rollback_if_reserved(
+    redis: &mut ConnectionManager,
+    reservation: Option<&FirewallReservation>,
+    request_id: Uuid,
+) {
+    if let Some(res) = reservation {
+        match run_rollback_daily_spend(redis, res).await {
+            Ok((applied, updated_daily)) => {
+                tracing::info!(
+                    %request_id,
+                    policy_id = %res.policy_id,
+                    applied,
+                    updated_daily_micro = updated_daily.as_u64(),
+                    "rolled back daily firewall spend (nonce remains locked)"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    %request_id,
+                    policy_id = %res.policy_id,
+                    error = %err,
+                    "failed to rollback daily firewall spend"
+                );
+            }
+        }
+    }
 }
 
 fn parse_route_pricing(route: &PaidRouteRecord) -> Result<(MicroUsdc, u16, Address), String> {
@@ -398,8 +525,72 @@ async fn process_paid_request(
     let current_request_hash =
         compute_request_hash(method.as_str(), path_for_hash, mcp_tool.as_deref(), &body);
     let current_request_hash_hex = format!("{current_request_hash:#x}");
+    let payee_hex = format!("{:#x}", state.config.splitter_address);
+    let raw_policy_key = extract_policy_key_header(&headers).map(str::to_owned);
 
     let Some(raw_payment_header) = extract_payment_header(&headers) else {
+        if state.config.require_agent_policy && raw_policy_key.is_none() {
+            record_firewall_block(
+                &state.db,
+                &route,
+                None,
+                None,
+                &payee_hex,
+                None,
+                &current_request_hash_hex,
+                amount,
+                fee_amount,
+                request_id,
+                "POLICY_KEY_REQUIRED",
+            )
+            .await;
+            return error_response_with_reason(
+                StatusCode::FORBIDDEN,
+                ErrorCode::FirewallPolicyBlocked,
+                "X-AGENT-POLICY-KEY header is required",
+                Some(request_id),
+                Some("POLICY_KEY_REQUIRED"),
+            );
+        }
+
+        if let Some(ref raw_key) = raw_policy_key {
+            match lookup_policy_constant_time(&state.db, raw_key).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    record_firewall_block(
+                        &state.db,
+                        &route,
+                        None,
+                        None,
+                        &payee_hex,
+                        None,
+                        &current_request_hash_hex,
+                        amount,
+                        fee_amount,
+                        request_id,
+                        "INVALID_POLICY_KEY",
+                    )
+                    .await;
+                    return error_response_with_reason(
+                        StatusCode::FORBIDDEN,
+                        ErrorCode::FirewallPolicyBlocked,
+                        "invalid agent policy key",
+                        Some(request_id),
+                        Some("INVALID_POLICY_KEY"),
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(%request_id, error = %err, "policy lookup failed (fail closed)");
+                    return error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        ErrorCode::ServiceUnavailable,
+                        "policy store unavailable",
+                        Some(request_id),
+                    );
+                }
+            }
+        }
+
         return issue_challenge(
             &mut state,
             &route,
@@ -457,11 +648,33 @@ async fn process_paid_request(
         }
     };
     if already_seen {
-        return error_response(
+        if let Some(ref raw_key) = raw_policy_key {
+            let policy_id = lookup_policy_constant_time(&state.db, raw_key)
+                .await
+                .ok()
+                .flatten()
+                .map(|p| p.id);
+            record_firewall_block(
+                &state.db,
+                &route,
+                policy_id,
+                Some(&proof.authorization.from),
+                &payee_hex,
+                Some(&nonce_hex),
+                &current_request_hash_hex,
+                amount,
+                fee_amount,
+                request_id,
+                "NONCE_REPLAY_DETECTED",
+            )
+            .await;
+        }
+        return error_response_with_reason(
             StatusCode::CONFLICT,
             ErrorCode::NonceReplayDetected,
             "payment nonce has already been used",
             Some(request_id),
+            Some("NONCE_REPLAY_DETECTED"),
         );
     }
 
@@ -563,35 +776,202 @@ async fn process_paid_request(
 
     let payer_hex = format!("{:#x}", verified.from);
 
-    // 5. Atomic anti-replay lock in Redis: SET nonce:{nonce} {payer} NX EX 300
-    let lock_res: RedisValue = match redis::cmd("SET")
-        .arg(&nonce_key)
-        .arg(&payer_hex)
-        .arg("NX")
-        .arg("EX")
-        .arg(NONCE_REPLAY_TTL_SECS)
-        .query_async(&mut state.redis)
+    // 5. Server-Side Atomic Wallet Firewall (when policy key present or required),
+    //    or Phase 2 backward-compatible nonce lock when policy key absent & optional.
+    let mut active_policy_id: Option<Uuid> = None;
+    let mut firewall_reservation: Option<FirewallReservation> = None;
+
+    if let Some(ref raw_key) = raw_policy_key {
+        let policy = match lookup_policy_constant_time(&state.db, raw_key).await {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                record_firewall_block(
+                    &state.db,
+                    &route,
+                    None,
+                    Some(&payer_hex),
+                    &payee_hex,
+                    Some(&nonce_hex),
+                    &current_request_hash_hex,
+                    challenge.amount_micro_usdc,
+                    fee_amount,
+                    request_id,
+                    "INVALID_POLICY_KEY",
+                )
+                .await;
+                return error_response_with_reason(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::FirewallPolicyBlocked,
+                    "invalid agent policy key",
+                    Some(request_id),
+                    Some("INVALID_POLICY_KEY"),
+                );
+            }
+            Err(err) => {
+                tracing::error!(%request_id, error = %err, "policy lookup failed (fail closed)");
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::ServiceUnavailable,
+                    "policy store unavailable",
+                    Some(request_id),
+                );
+            }
+        };
+
+        let policy_id = policy.id;
+        active_policy_id = Some(policy_id);
+
+        let (daily_limit_micro, max_rpm, loop_threshold_10s) = match validate_static_policy(
+            &policy,
+            verified.from,
+            &route.slug,
+            challenge.amount_micro_usdc,
+        ) {
+            Ok(limits) => limits,
+            Err(FirewallBlock {
+                status,
+                error_code,
+                reason,
+                message,
+            }) => {
+                record_firewall_block(
+                    &state.db,
+                    &route,
+                    Some(policy_id),
+                    Some(&payer_hex),
+                    &payee_hex,
+                    Some(&nonce_hex),
+                    &current_request_hash_hex,
+                    challenge.amount_micro_usdc,
+                    fee_amount,
+                    request_id,
+                    reason,
+                )
+                .await;
+                return error_response_with_reason(
+                    status,
+                    error_code,
+                    message,
+                    Some(request_id),
+                    Some(reason),
+                );
+            }
+        };
+
+        let utc_date = utc_date_key();
+        match run_reserve_and_check(
+            &mut state.redis,
+            ReserveCheckParams {
+                policy_id,
+                nonce_key: &nonce_key,
+                request_hash_hex: &current_request_hash_hex,
+                payer_hex: &payer_hex,
+                price_micro_usdc: challenge.amount_micro_usdc,
+                daily_limit_micro,
+                max_rpm,
+                loop_threshold_10s,
+                request_id,
+                nonce_ttl_secs: NONCE_REPLAY_TTL_SECS,
+                utc_date: &utc_date,
+                now_ms: unix_now_ms(),
+            },
+        )
         .await
-    {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::error!(%request_id, error = %err, "redis atomic replay lock failed (fail closed)");
+        {
+            Ok(Ok(reservation)) => {
+                firewall_reservation = Some(reservation);
+            }
+            Ok(Err(FirewallBlock {
+                status,
+                error_code,
+                reason,
+                message,
+            })) => {
+                record_firewall_block(
+                    &state.db,
+                    &route,
+                    Some(policy_id),
+                    Some(&payer_hex),
+                    &payee_hex,
+                    Some(&nonce_hex),
+                    &current_request_hash_hex,
+                    challenge.amount_micro_usdc,
+                    fee_amount,
+                    request_id,
+                    reason,
+                )
+                .await;
+                return error_response_with_reason(
+                    status,
+                    error_code,
+                    message,
+                    Some(request_id),
+                    Some(reason),
+                );
+            }
+            Err(err) => {
+                tracing::error!(%request_id, %policy_id, error = %err, "redis firewall script failed (fail closed)");
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::ServiceUnavailable,
+                    "firewall state store unavailable",
+                    Some(request_id),
+                );
+            }
+        }
+    } else if state.config.require_agent_policy {
+        record_firewall_block(
+            &state.db,
+            &route,
+            None,
+            Some(&payer_hex),
+            &payee_hex,
+            Some(&nonce_hex),
+            &current_request_hash_hex,
+            challenge.amount_micro_usdc,
+            fee_amount,
+            request_id,
+            "POLICY_KEY_REQUIRED",
+        )
+        .await;
+        return error_response_with_reason(
+            StatusCode::FORBIDDEN,
+            ErrorCode::FirewallPolicyBlocked,
+            "X-AGENT-POLICY-KEY header is required",
+            Some(request_id),
+            Some("POLICY_KEY_REQUIRED"),
+        );
+    } else {
+        // Phase 2 backward-compatible atomic anti-replay lock: SET nonce:{nonce} {payer} NX EX 300
+        let lock_res: RedisValue = match redis::cmd("SET")
+            .arg(&nonce_key)
+            .arg(&payer_hex)
+            .arg("NX")
+            .arg("EX")
+            .arg(NONCE_REPLAY_TTL_SECS)
+            .query_async(&mut state.redis)
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(%request_id, error = %err, "redis atomic replay lock failed (fail closed)");
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::ServiceUnavailable,
+                    "payment state store unavailable",
+                    Some(request_id),
+                );
+            }
+        };
+
+        if matches!(lock_res, RedisValue::Nil) {
             return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::ServiceUnavailable,
-                "payment state store unavailable",
+                StatusCode::CONFLICT,
+                ErrorCode::NonceReplayDetected,
+                "payment nonce replay detected",
                 Some(request_id),
             );
         }
-    };
-
-    if matches!(lock_res, RedisValue::Nil) {
-        return error_response(
-            StatusCode::CONFLICT,
-            ErrorCode::NonceReplayDetected,
-            "payment nonce replay detected",
-            Some(request_id),
-        );
     }
 
     // 6. Read-only RPC verification: balanceOf(payer) >= amount && !authorizationState(payer, nonce)
@@ -603,6 +983,7 @@ async fn process_paid_request(
         Ok(b) => b,
         Err(err) => {
             tracing::error!(%request_id, error = %err, "RPC balanceOf check failed (fail closed)");
+            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::ServiceUnavailable,
@@ -612,6 +993,7 @@ async fn process_paid_request(
         }
     };
     if balance < U256::from(challenge.amount_micro_usdc.as_u64()) {
+        rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
         return error_response(
             StatusCode::PAYMENT_REQUIRED,
             ErrorCode::PaymentInvalidProof,
@@ -628,6 +1010,7 @@ async fn process_paid_request(
         Ok(used) => used,
         Err(err) => {
             tracing::error!(%request_id, error = %err, "RPC authorizationState check failed (fail closed)");
+            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::ServiceUnavailable,
@@ -637,6 +1020,7 @@ async fn process_paid_request(
         }
     };
     if auth_used {
+        rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
         return error_response(
             StatusCode::CONFLICT,
             ErrorCode::NonceReplayDetected,
@@ -649,7 +1033,6 @@ async fn process_paid_request(
     let started = Instant::now();
     let req_id_hdr = request_id_header_value(request_id);
     let ledger_id = Uuid::new_v4();
-    let payee_hex = format!("{:#x}", state.config.splitter_address);
 
     let forward_result = forward_request(ForwardParams {
         target_url: &target_url,
@@ -672,7 +1055,7 @@ async fn process_paid_request(
                 id: ledger_id,
                 request_id,
                 route_id: route.id,
-                policy_id: None,
+                policy_id: active_policy_id,
                 payer_wallet: payer_hex.clone(),
                 payee_wallet: payee_hex,
                 nonce: nonce_hex.clone(),
@@ -681,12 +1064,15 @@ async fn process_paid_request(
                 amount_micro_usdc: challenge.amount_micro_usdc,
                 fee_micro_usdc: fee_amount,
                 status: "settling",
+                block_reason: None,
                 upstream_status: Some(i32::from(upstream.status.as_u16())),
                 latency_ms,
             };
 
             if let Err(err) = state.db.insert_ledger(&ledger_row).await {
                 tracing::error!(%request_id, %ledger_id, error = %err, "failed to insert settling ledger row");
+                rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id)
+                    .await;
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     ErrorCode::ServiceUnavailable,
@@ -700,7 +1086,7 @@ async fn process_paid_request(
                 ledger_id,
                 request_id,
                 route_id: route.id,
-                policy_id: None,
+                policy_id: active_policy_id,
                 network: challenge.network.clone(),
                 provider_wallet: format!("{provider:#x}"),
                 fee_bps: challenge.fee_bps,
@@ -717,6 +1103,12 @@ async fn process_paid_request(
                 Ok(j) => j,
                 Err(err) => {
                     tracing::error!(%request_id, %ledger_id, error = %err, "failed to serialize settlement event");
+                    rollback_if_reserved(
+                        &mut state.redis,
+                        firewall_reservation.as_ref(),
+                        request_id,
+                    )
+                    .await;
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         ErrorCode::InternalError,
@@ -736,6 +1128,8 @@ async fn process_paid_request(
 
             if let Err(err) = xadd_res {
                 tracing::error!(%request_id, %ledger_id, error = %err, "failed to XADD settlement event");
+                rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id)
+                    .await;
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     ErrorCode::ServiceUnavailable,
@@ -772,15 +1166,24 @@ async fn process_paid_request(
             if let Ok(hdr_val) = HeaderValue::from_str(&encoded_resp) {
                 resp.headers_mut().insert(HEADER_PAYMENT_RESPONSE, hdr_val);
             }
+            if let Some(ref res) = firewall_reservation {
+                if let Ok(rem_val) =
+                    HeaderValue::from_str(&res.daily_remaining_micro.as_u64().to_string())
+                {
+                    resp.headers_mut()
+                        .insert(HEADER_FIREWALL_DAILY_REMAINING, rem_val);
+                }
+            }
             resp
         }
         Ok(upstream) => {
+            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
             let upstream_code = upstream.status.as_u16();
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
                 request_id,
                 route_id: route.id,
-                policy_id: None,
+                policy_id: active_policy_id,
                 payer_wallet: payer_hex,
                 payee_wallet: payee_hex,
                 nonce: nonce_hex,
@@ -789,6 +1192,7 @@ async fn process_paid_request(
                 amount_micro_usdc: challenge.amount_micro_usdc,
                 fee_micro_usdc: fee_amount,
                 status: "aborted_upstream_fail",
+                block_reason: None,
                 upstream_status: Some(i32::from(upstream_code)),
                 latency_ms,
             };
@@ -811,11 +1215,12 @@ async fn process_paid_request(
         }
         Err(ForwardError::SsrfBlocked(err)) => {
             tracing::warn!(%request_id, error = %err, "SSRF guard blocked upstream");
+            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
                 request_id,
                 route_id: route.id,
-                policy_id: None,
+                policy_id: active_policy_id,
                 payer_wallet: payer_hex,
                 payee_wallet: payee_hex,
                 nonce: nonce_hex,
@@ -824,6 +1229,7 @@ async fn process_paid_request(
                 amount_micro_usdc: challenge.amount_micro_usdc,
                 fee_micro_usdc: fee_amount,
                 status: "aborted_upstream_fail",
+                block_reason: None,
                 upstream_status: None,
                 latency_ms,
             };
@@ -838,11 +1244,12 @@ async fn process_paid_request(
             )
         }
         Err(ForwardError::Timeout) => {
+            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
                 request_id,
                 route_id: route.id,
-                policy_id: None,
+                policy_id: active_policy_id,
                 payer_wallet: payer_hex,
                 payee_wallet: payee_hex,
                 nonce: nonce_hex,
@@ -851,6 +1258,7 @@ async fn process_paid_request(
                 amount_micro_usdc: challenge.amount_micro_usdc,
                 fee_micro_usdc: fee_amount,
                 status: "aborted_upstream_fail",
+                block_reason: None,
                 upstream_status: None,
                 latency_ms,
             };
@@ -866,11 +1274,12 @@ async fn process_paid_request(
         }
         Err(err) => {
             tracing::warn!(%request_id, error = %err, "upstream transport failure");
+            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
                 request_id,
                 route_id: route.id,
-                policy_id: None,
+                policy_id: active_policy_id,
                 payer_wallet: payer_hex,
                 payee_wallet: payee_hex,
                 nonce: nonce_hex,
@@ -879,6 +1288,7 @@ async fn process_paid_request(
                 amount_micro_usdc: challenge.amount_micro_usdc,
                 fee_micro_usdc: fee_amount,
                 status: "aborted_upstream_fail",
+                block_reason: None,
                 upstream_status: None,
                 latency_ms,
             };

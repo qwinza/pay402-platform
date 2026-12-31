@@ -18,7 +18,7 @@ DETECT_FOUNDRY = \
 		FOUNDRY_BIN="$$(dirname "$$(command -v forge)")"; \
 	fi
 
-.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2
+.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3
 
 infra-up:
 	docker compose -f $(COMPOSE_FILE) up -d --wait
@@ -130,4 +130,30 @@ contracts-deploy-local:
 
 e2e-phase2:
 	bash tests/scripts/e2e-phase2.sh
+
+sdk-python-test:
+	@set -e; \
+	if [ ! -x packages/sdk-python/.venv/bin/pytest ]; then \
+		python3 -m venv packages/sdk-python/.venv; \
+		packages/sdk-python/.venv/bin/pip install --upgrade pip; \
+		packages/sdk-python/.venv/bin/pip install -e "packages/sdk-python[dev]"; \
+	fi; \
+	packages/sdk-python/.venv/bin/pytest packages/sdk-python/tests -v
+
+sdk-ts-test:
+	@set -e; \
+	cd packages/sdk-ts && \
+	if [ -f package-lock.json ]; then \
+		if [ ! -d node_modules ]; then npm install --no-audit --no-fund; fi; \
+		npm run typecheck && npm test && npm run build; \
+	elif command -v pnpm >/dev/null 2>&1 && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm --version >/dev/null 2>&1; then \
+		if [ ! -d node_modules ]; then pnpm install --no-frozen-lockfile; fi; \
+		pnpm typecheck && pnpm test && pnpm build; \
+	else \
+		if [ ! -d node_modules ]; then npm install --no-audit --no-fund; fi; \
+		npm run typecheck && npm test && npm run build; \
+	fi
+
+e2e-phase3:
+	bash tests/scripts/e2e-phase3.sh
 

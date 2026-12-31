@@ -7,6 +7,57 @@
 | Fase 0 | `PRD-00-INFRASTRUCTURE-FOUNDATION.md` | **DONE** | All 5 acceptance criteria passed; ready for Fase 1 (`PRD-01-SMART-CONTRACT.md`). |
 | Fase 1 | `PRD-01-SMART-CONTRACT.md` | **DONE** | All 7 acceptance criteria passed (build, 23 Foundry tests w/ 1,000 fuzz & 256×32 invariant runs, Slither 0 High / 0 Medium, Anvil local deploy verified via `cast call`, Phase 0 regression 25/25); ready for Fase 2 (`PRD-02-CORE-PROXY-AND-SETTLER.md`). |
 | Fase 2 | `PRD-02-CORE-PROXY-AND-SETTLER.md` | **DONE** | All 5 acceptance criteria passed (`make check` 0 warnings, `make test` 38/38 + 1 ignored e2e, `make infra-up && make migrate` idempotent 2×, `make e2e-phase2` 6/6 scenarios w/ exact Anvil balances, `make contracts-test` 23/23 + zero isolation/float violations); ready for Fase 3 (`PRD-03-WALLET-FIREWALL-AND-SDK.md`). |
+| Fase 3 | `PRD-03-WALLET-FIREWALL-AND-SDK.md` | **DONE** | All 6 acceptance criteria passed (`make check && make test` 0 warnings / 43/43 incl. live Redis Lua, `make sdk-python-test` 21/21, `make sdk-ts-test` strict `tsc` + 12/12 `vitest` + build, `make migrate` 2× idempotent w/ strict least-privilege `pay402_proxy`, `make e2e-phase3` 8/8 incl. exact 2/20 TOCTOU concurrency split & `blocked_ledger=22`, `make e2e-phase2` 6/6 + `make contracts-test` 23/23 + zero isolation/float/process violations); ready for Fase 4 (`PRD-04-DASHBOARD-AND-CONTROL-PLANE.md`). |
+
+---
+
+## Fase 3 — Server-Side Atomic Wallet Firewall (Redis Lua) & Dual Client SDK (Completed 2026-12-31)
+
+### Files Created / Modified
+- **Database Migration:** `infra/migrations/0003_firewall_grants.sql` (active lookup index `idx_agent_policies_key_hash_active`, `idx_audit_events_event_type_created`, explicit least-privilege grants with zero `UPDATE`/`DELETE`/`TRUNCATE` for `pay402_proxy`).
+- **Core Crate (`crates/pay402-core/`):** `src/protocol.rs` (added `HEADER_FIREWALL_DAILY_REMAINING`, `ErrorCode::{FirewallPolicyBlocked, FirewallLoopDetected, FirewallRpmExceeded}`, optional `ErrorEnvelope.reason`, unit test coverage), `src/lib.rs` (re-export `HEADER_FIREWALL_DAILY_REMAINING`).
+- **Public Data-Plane Proxy (`services/proxy/` — zero `RELAYER_PRIVATE_KEY`):**
+  - `Cargo.toml` (added `sha2.workspace = true`), `src/config.rs` (`PAY402_REQUIRE_AGENT_POLICY`, default `false`), `src/main.rs` (`mod firewall;` + startup log field).
+  - `src/lua/reserve_and_check.lua` (atomic check-and-reserve: kill-switch, nonce anti-replay, 60s sliding-window RPM ZSET, 10s sliding-window loop breaker ZSET, exact integer daily cap).
+  - `src/lua/rollback_daily_spend.lua` (atomic idempotent daily spend rollback via `fw:rolledback:{request_id}`, clamped to `>= 0`, preserves nonce lock).
+  - `src/firewall.rs` (SHA-256 policy key hashing, constant-time byte comparison, static policy checks incl. wallet binding/freeze/whitelist/max-per-call, Redis Lua runners, unit + live Redis Lua integration tests).
+  - `src/db.rs` (`PaidRouteRecord.account_id`, `AgentPolicyRecord`, `find_policy_by_key_hash`, `NewLedgerRow.block_reason`, `insert_blocked_ledger` using `ON CONFLICT DO NOTHING` so `pay402_proxy` remains strictly `INSERT`-only on `payment_ledger`, `NewAuditEvent`, `insert_audit_event`).
+  - `src/forwarder.rs` (strips upstream `X-FIREWALL-DAILY-REMAINING` to prevent spoofing).
+  - `src/handlers.rs` (policy key extraction w/ zero raw logging, pre-challenge key validation, atomic firewall enforcement + Phase 2 backward-compatible fallback, rollback on RPC/ledger/XADD/upstream failures, `audit_events` + `blocked_firewall` ledger recording, `X-FIREWALL-DAILY-REMAINING` response header on `2xx`).
+- **Python Client SDK (`packages/sdk-python/` — `pay402_agent`, isolated `.venv`):**
+  - Removed `.gitkeep`; added `pyproject.toml`, `src/pay402_agent/{__init__.py, errors.py, crypto.py, firewall.py, client.py}`, `tests/{test_crypto.py, test_firewall.py, test_client.py}`.
+- **TypeScript Client SDK (`packages/sdk-ts/` — `@pay402/agent`):**
+  - Removed `.gitkeep`; added `package.json`, `package-lock.json`, `tsconfig.json`, `tsconfig.build.json`, `src/{index.ts, errors.ts, crypto.ts, firewall.ts, client.ts}`, `test/{crypto.test.ts, firewall.test.ts, client.test.ts}`.
+- **Tooling, Config & E2E Tests:** `.gitignore` (Python `.venv/`/cache & TS `dist/`), `.env.example` (`PAY402_REQUIRE_AGENT_POLICY=false`), `Makefile` (`sdk-python-test`, `sdk-ts-test`, `e2e-phase3`), `tests/scripts/e2e-phase2.sh` (seeded `e2e-phase2-policy` for `pk_live_super_secret_should_strip` + FK-safe cleanup), `tests/scripts/{e2e-phase3.sh, e2e_phase3_driver.py, e2e_phase3_ts_driver.mjs}`.
+
+### Acceptance Criteria Verification Results
+- [x] **1. `make check && make test`** — exit code `0`: `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings, 0 errors**; `cargo test --workspace` **43 passed, 0 failed, 1 ignored (`e2e_phase2`)**:
+  - `pay402-core`: **30 passed**
+  - `pay402-proxy`: **11 passed** (incl. `firewall::tests::lua_scripts_enforce_all_guards_and_idempotent_rollback` against live Redis)
+  - `pay402-settler`: **2 passed**
+  - `mock-upstream`: **0 tests**, ok
+- [x] **2. `make sdk-python-test`** — exit code `0`, **21 passed, 0 failed, 0 warnings** (`8.08s`, Python 3.11.9 venv): Phase 1 canonical `compute_nonce` vector `0xf6937c88db0f8dfb00f789887100d993ea6f36a68c752a9c7e7d272bd089135e`, strict `int` rejecting `float`/`bool`/negative, allowlists, rogue gateway abort before signing, `asyncio.Lock` concurrency (2/10), loop breaker, rollback on `502`/`504`, `repr()`/`str()` secret redaction.
+- [x] **3. `make sdk-ts-test`** — exit code `0` (`20s`): `tsc --noEmit` strict mode **0 errors**, `vitest run` **3 test files, 12 passed, 0 failed**, `tsc -p tsconfig.build.json` clean build into `dist/`.
+- [x] **4. `make infra-up && make migrate && make migrate`** — exit code `0`, idempotent 2×. Verified `pay402_proxy` exact grants via `information_schema.role_table_grants`: `agent_policies` = `SELECT`, `audit_events` = `INSERT`, `payment_ledger` = `INSERT` (zero `UPDATE`/`DELETE`/`TRUNCATE`). Verified indexes `idx_agent_policies_key_hash_active` and `idx_audit_events_event_type_created`.
+- [x] **5. `make e2e-phase3`** — exit code `0`, **8/8 scenarios passed** + live Redis Lua test + zero secret leaks (Anvil `MockUSDC` = `0x0B306BF915C4d645ff596e518fAf3F9669b97016`, `PaymentSplitter` = `0x959922bE3CAee4b8Cd9a407cc3ac1C251C2007B1`; `block.timestamp` synced `1798706525` → `1798707149`):
+  - **Initial Anvil balances (micro-USDC):** `payer=10000000000`, `provider=0`, `treasury=0`, `splitter=0`.
+  - **Scenario 1 (Python SDK REST + MCP):** `200 OK`, settled (`X-FIREWALL-DAILY-REMAINING`: `9000000` → `8000000`).
+  - **Scenario 2 (TypeScript SDK REST + MCP):** `200 OK`, settled (`X-FIREWALL-DAILY-REMAINING`: `7000000` → `6000000`).
+  - **Scenario 3 (Atomic 20-Way TOCTOU Race):** `daily_limit=2_000_000`, price `1_000_000`, 20 parallel signed requests → **exact `ok_count: 2`, `blocked_count: 18`**, Redis `fw:daily:{race_policy_id}:{UTC_DATE} = 2000000`, both settled.
+  - **Scenario 4 (Loop Circuit Breaker):** `loop_threshold_10s=3`, 3 passed/settled, 4th rejected **`429 FIREWALL_LOOP_DETECTED`**.
+  - **Scenario 5 (Instant Kill-Switch):** Redis `fw:frozen:{kill_policy_id}="1"` → rejected **`403 KILL_SWITCH_ACTIVE`**.
+  - **Scenario 6 (Upstream 500 Rollback + Nonce Locked):** `502 UPSTREAM_BAD_RESPONSE`, Redis daily spend unchanged (`4000000` → `4000000`), SDK local `spent_micro=0`, payer unchanged (`9991000000`), nonce replay rejected **`409 NONCE_REPLAY_DETECTED`**.
+  - **Scenario 7 (Local Firewall Defense):** Python & TS both rejected `MAX_PER_CALL_EXCEEDED` locally (`http_calls=1`, `sign_calls=0`).
+  - **Scenario 8 (Binding/Whitelist/Invalid Key/Audit):** verified `INVALID_POLICY_KEY`, `WALLET_BINDING_MISMATCH`, `ROUTE_NOT_WHITELISTED`; **`audit_events=24`**, **`blocked_ledger=22`** (all 5 post-verification block reasons confirmed in `payment_ledger`), **0** raw key leaks in `audit_events` or service logs.
+  - **Final Anvil balances (micro-USDC):** `payer=9991000000` (delta `-9000000`), `provider=8865000` (delta `+8865000`), `treasury=135000` (delta `+135000`), `splitter=0`.
+- [x] **6. Regressions & Security Audits** — exit code `0`:
+  - `make e2e-phase2`: **6/6 scenarios passed** in `3.23s` (exact final Anvil balances: `payer=9998000000` delta `-2000000`, `provider=1970000` delta `+1970000`, `treasury=30000` delta `+30000`, `splitter=0`, zero secret leaks).
+  - `make contracts-test`: **23 passed, 0 failed, 0 skipped** (`PaymentSplitterTest` 22 incl. 1,000 fuzz runs; `PaymentSplitterInvariantTest` 256 runs, 8,192 calls, 0 reverts).
+  - Isolation audit (`grep -rn "RELAYER_PRIVATE_KEY" services/proxy/`): **0 matches**.
+  - Zero-float audit: **0** matches in Rust (`crates/`, `services/`, `tests/mock-upstream/`), **0** float usage in Python SDK (`packages/sdk-python/src/`), **0** `parseFloat` in TS SDK (`packages/sdk-ts/src/`).
+  - Leftover processes (`pgrep -fl 'mock-upstream|pay402-proxy|pay402-settler'`): **0 running**.
+
+**Fase 3 is signed off and ready to proceed to Fase 4 (`PRD-04-DASHBOARD-AND-CONTROL-PLANE.md`).**
 
 ---
 
