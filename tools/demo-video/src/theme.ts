@@ -1,42 +1,52 @@
+import type React from "react";
+import { Easing } from "remotion";
+import { FONT_MONO, FONT_SANS } from "./fonts";
+
 export const COLORS = {
-  bg: "#0A0D14",
-  bgDeep: "#06080D",
-  surface: "#111827",
-  surfaceElevated: "#151E2E",
-  border: "#1F2937",
-  borderBright: "#334155",
-  text: "#F8FAFC",
-  textMuted: "#94A3B8",
-  textSubtle: "#64748B",
-  baseBlue: "#0052FF",
-  baseBlueLight: "#3B82F6",
-  baseBlueSoft: "rgba(0, 82, 255, 0.16)",
-  emerald: "#10B981",
-  emeraldLight: "#34D399",
-  emeraldSoft: "rgba(16, 185, 129, 0.14)",
-  crimson: "#EF4444",
-  crimsonLight: "#F87171",
-  crimsonSoft: "rgba(239, 68, 68, 0.16)",
+  bg: "#09090B",
+  surface: "#111113",
+  surfaceRecessed: "#0C0C0E",
+  border: "#27272A",
+  borderHairline: "#1E1E22",
+  borderSubtle: "#18181B",
+  gridLine: "rgba(255, 255, 255, 0.035)",
+  textPrimary: "#FAFAFA",
+  textSubtitle: "#E4E4E7",
+  textSecondary: "#A1A1AA",
+  textMeta: "#71717A",
+  textDim: "#52525B",
+  accent: "#0052FF",
+  emerald: "#22C55E",
+  vermilion: "#EF4444",
   amber: "#F59E0B",
-  amberLight: "#FBBF24",
-  amberSoft: "rgba(245, 158, 11, 0.14)",
 } as const;
 
 export const FONTS = {
-  sans: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-  mono: '"JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace',
+  sans: FONT_SANS,
+  mono: FONT_MONO,
 } as const;
+
+export const MOTION = {
+  easeExpoOut: Easing.bezier(0.16, 1, 0.3, 1),
+  springCrit: { damping: 200, stiffness: 180, mass: 1 },
+} as const;
+
+export const TABULAR_NUMS: React.CSSProperties = {
+  fontVariantNumeric: "tabular-nums",
+};
 
 export const LAYOUT = {
   width: 1920,
   height: 1080,
   fps: 30,
   durationInFrames: 2700,
-  safeX: 64,
-  safeTop: 64,
-  safeBottom: 72,
-  headerHeight: 56,
-  lowerThirdHeight: 92,
+  marginX: 88,
+  chapterTop: 44,
+  topContent: 96,
+  bottomContent: 120,
+  subtitleBottom: 56,
+  radius: 6,
+  gridSize: 64,
 } as const;
 
 export const SCENES = {
@@ -51,4 +61,3 @@ export const SCENES = {
   s5Start: 2280,
   s5Dur: 420, // 1:16 - 1:30
 } as const;
-

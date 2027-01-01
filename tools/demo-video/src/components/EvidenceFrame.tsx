@@ -1,35 +1,39 @@
 import React from "react";
 import { Img, interpolate, staticFile, useCurrentFrame } from "remotion";
 import { CaptureRecord } from "../data/evidence";
-import { COLORS, FONTS } from "../theme";
+import { COLORS, FONTS, LAYOUT, MOTION } from "../theme";
 
 interface EvidenceFrameProps {
   capture?: CaptureRecord;
   urlLabel: string;
-  liveBadge?: string;
+  label?: string;
   fallback: React.ReactNode;
   panDuration?: number;
+  maxScale?: number;
   style?: React.CSSProperties;
 }
 
 export const EvidenceFrame: React.FC<EvidenceFrameProps> = ({
   capture,
   urlLabel,
-  liveBadge = "LIVE CAPTURE",
+  label = "RELEASE ARTIFACT",
   fallback,
-  panDuration = 140,
+  panDuration = 150,
+  maxScale = 1.03,
   style,
 }) => {
   const frame = useCurrentFrame();
   const useLive = Boolean(capture && capture.ok && !capture.fallback && capture.assetPath);
 
-  const scale = interpolate(frame, [0, panDuration], [1.0, 1.05], {
+  const scale = interpolate(frame, [0, panDuration], [1.0, maxScale], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
+    easing: MOTION.easeExpoOut,
   });
-  const translateY = interpolate(frame, [0, panDuration], [0, -18], {
+  const translateY = interpolate(frame, [0, panDuration], [0, -8], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
+    easing: MOTION.easeExpoOut,
   });
 
   return (
@@ -38,73 +42,53 @@ export const EvidenceFrame: React.FC<EvidenceFrameProps> = ({
         display: "flex",
         flexDirection: "column",
         backgroundColor: COLORS.surface,
-        border: `1px solid ${COLORS.borderBright}`,
-        borderRadius: 18,
+        border: `1px solid ${COLORS.border}`,
+        borderRadius: LAYOUT.radius,
         overflow: "hidden",
-        boxShadow: "0 24px 60px rgba(0,0,0,0.52)",
         ...style,
       }}
     >
-      {/* Browser bar */}
+      {/* Minimal browser bar — no traffic-light dots, no pills */}
       <div
         style={{
-          height: 46,
-          backgroundColor: "#141C2B",
+          height: 38,
+          backgroundColor: COLORS.surface,
           borderBottom: `1px solid ${COLORS.border}`,
           padding: "0 18px",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
+          gap: 16,
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-          <span
-            style={{ width: 11, height: 11, borderRadius: "50%", backgroundColor: "#475569" }}
-          />
-          <span
-            style={{ width: 11, height: 11, borderRadius: "50%", backgroundColor: "#475569" }}
-          />
-          <span
-            style={{ width: 11, height: 11, borderRadius: "50%", backgroundColor: "#475569" }}
-          />
-          <div
-            style={{
-              marginLeft: 12,
-              backgroundColor: "#0A0F1A",
-              border: `1px solid ${COLORS.border}`,
-              borderRadius: 8,
-              padding: "4px 14px",
-              fontFamily: FONTS.mono,
-              fontSize: 15,
-              color: COLORS.textMuted,
-              flex: 1,
-              minWidth: 0,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {urlLabel}
-          </div>
-        </div>
         <span
           style={{
             fontFamily: FONTS.mono,
-            fontSize: 14,
-            fontWeight: 700,
+            fontSize: 13,
+            fontWeight: 400,
+            color: COLORS.textMeta,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
             whiteSpace: "nowrap",
-            flexShrink: 0,
-            marginLeft: 12,
-            color: useLive ? COLORS.emeraldLight : COLORS.baseBlueLight,
-            backgroundColor: useLive ? COLORS.emeraldSoft : COLORS.baseBlueSoft,
-            border: `1px solid ${useLive ? COLORS.emerald : COLORS.baseBlue}66`,
-            padding: "4px 12px",
-            borderRadius: 999,
-            letterSpacing: "0.04em",
+            minWidth: 0,
           }}
         >
-          {useLive ? liveBadge : "VERIFIED EVIDENCE"}
+          {urlLabel}
+        </span>
+        <span
+          style={{
+            fontFamily: FONTS.mono,
+            fontSize: 12,
+            fontWeight: 500,
+            letterSpacing: "0.08em",
+            textTransform: "uppercase",
+            color: COLORS.textDim,
+            whiteSpace: "nowrap",
+            flexShrink: 0,
+          }}
+        >
+          {label}
         </span>
       </div>
 
@@ -129,4 +113,3 @@ export const EvidenceFrame: React.FC<EvidenceFrameProps> = ({
     </div>
   );
 };
-

@@ -1,343 +1,273 @@
 import React from "react";
-import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
-import { LayoutFrame, ShieldLogo } from "../components/LayoutFrame";
+import { interpolate, useCurrentFrame } from "remotion";
+import { LayoutFrame } from "../components/LayoutFrame";
 import { evidence } from "../data/evidence";
-import { COLORS, FONTS, SCENES } from "../theme";
+import { COLORS, FONTS, LAYOUT, MOTION, SCENES, TABULAR_NUMS } from "../theme";
 
-const PROOF_CARDS = [
+const AUDIT_ROWS = [
+  { label: "Static Analysis (Slither)", value: "0 High / 0 Medium / 0 Low" },
+  { label: "Smart Contract Tests (Foundry)", value: "31 passed" },
+  { label: "Core & Fuzzing (Rust + Proptest)", value: "62 unit + 12,500 fuzz cases" },
+  { label: "Client SDK Test Suite", value: "33 passed (21 Python · 12 TS)" },
   {
-    title: "Slither Static Analysis",
-    metric: evidence.metrics.slitherShort,
-    detail: "0 High / 0 Medium / 0 Low across 102 detectors",
-    accent: COLORS.emerald,
-  },
-  {
-    title: "Foundry Smart Contracts",
-    metric: `${evidence.metrics.foundryTests} Tests`,
-    detail: evidence.metrics.foundryDetail,
-    accent: COLORS.baseBlueLight,
-  },
-  {
-    title: "Rust Core & Services",
-    metric: `${evidence.metrics.rustTests} + ${evidence.metrics.proptestCases}`,
-    detail: "Unit/integration tests + proptest fuzz cases",
-    accent: "#38BDF8",
-  },
-  {
-    title: "Dual Agent SDKs",
-    metric: `${evidence.metrics.sdkTestsTotal} Tests`,
-    detail: `${evidence.metrics.sdkTestsPython} Python (pytest) · ${evidence.metrics.sdkTestsTs} TypeScript (vitest)`,
-    accent: "#A78BFA",
-  },
-  {
-    title: "Hardened Containers",
-    metric: `UID ${evidence.metrics.distrolessUid}`,
-    detail: `Distroless non-root · ${evidence.metrics.trivyCves} Trivy CVEs`,
-    accent: COLORS.emerald,
-  },
-  {
-    title: "Live Public Registries",
-    metric: "CI GREEN",
-    detail: "PyPI 0.1.0b2 · npm @pay402-agent/sdk · BaseScan",
-    accent: COLORS.baseBlueLight,
+    label: "Container Hardening (Distroless UID 65532)",
+    value: "0 HIGH / CRITICAL Trivy CVEs",
   },
 ] as const;
 
 export const Scene5ProofCTA: React.FC = () => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
 
-  // Part A (0-195) covers 78s contact-sheet frame (local 60).
-  // Part B (195-420) covers 87s contact-sheet frame (local 330).
-  const gridOut = interpolate(frame, [185, 210], [1, 0], {
+  // Part A: 1:16-1:22 (local 0-180), Part B: 1:22-1:30 (local 180-420)
+  const ledgerOpacity = interpolate(frame, [168, 182], [1, 0], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
+    easing: MOTION.easeExpoOut,
   });
-  const ctaIn = interpolate(frame, [195, 222], [0, 1], {
+  const outroOpacity = interpolate(frame, [178, 196], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
+    easing: MOTION.easeExpoOut,
   });
-  const ctaScale = spring({
-    frame: Math.max(0, frame - 195),
-    fps,
-    config: { damping: 16, stiffness: 110 },
-  });
+  const outroY = interpolate(outroOpacity, [0, 1], [14, 0]);
 
   return (
     <LayoutFrame
-      sceneTag="05 / 05"
-      sceneLabel={frame < 200 ? "DevSecOps Proof" : "Install & Launch"}
-      accentColor={COLORS.emerald}
+      chapter="05 — VERIFICATION & INSTALL"
       globalFrameOffset={SCENES.s5Start}
       caption="Open source & live today on PyPI and npm. Built for AI agents on Base."
     >
-      {/* Part A: 6-Card DevSecOps Proof Grid */}
+      {/* Part A: Monograph Verification & Audit Spec Sheet (no cards, no PASS pills) */}
       <div
         style={{
           position: "absolute",
           inset: 0,
-          opacity: gridOut,
+          opacity: ledgerOpacity,
           display: "flex",
           flexDirection: "column",
           justifyContent: "center",
-          gap: 24,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ fontSize: 42, fontWeight: 900, letterSpacing: "-0.025em" }}>
-            Audited, Tested &amp; CI-Verified
-          </div>
-          <div
-            style={{
-              fontFamily: FONTS.mono,
-              fontSize: 20,
-              fontWeight: 800,
-              color: COLORS.emeraldLight,
-              backgroundColor: COLORS.emeraldSoft,
-              border: `1.5px solid ${COLORS.emerald}88`,
-              padding: "8px 20px",
-              borderRadius: 999,
-            }}
-          >
-            ● Pay402 DevSecOps CI — PASSING
-          </div>
-        </div>
-
         <div
           style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(3, 1fr)",
-            gap: 22,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "baseline",
+            marginBottom: 40,
           }}
         >
-          {PROOF_CARDS.map((card, i) => {
-            const p = spring({
-              frame: Math.max(0, frame - i * 6),
-              fps,
-              config: { damping: 16, stiffness: 120 },
+          <h2
+            style={{
+              margin: 0,
+              fontFamily: FONTS.sans,
+              fontSize: 44,
+              fontWeight: 600,
+              letterSpacing: "-0.03em",
+              lineHeight: 1.1,
+              color: COLORS.textPrimary,
+            }}
+          >
+            Verification &amp; Audit Ledger
+          </h2>
+          <span
+            style={{
+              fontFamily: FONTS.mono,
+              fontSize: 13,
+              fontWeight: 500,
+              letterSpacing: "0.1em",
+              color: COLORS.textMeta,
+              ...TABULAR_NUMS,
+            }}
+          >
+            {evidence.release.version} · DEVSECOPS CI
+          </span>
+        </div>
+
+        <div style={{ width: "100%" }}>
+          {AUDIT_ROWS.map((row, i) => {
+            const rowStart = 6 + i * 7;
+            const rowProg = interpolate(frame, [rowStart, rowStart + 14], [0, 1], {
+              extrapolateLeft: "clamp",
+              extrapolateRight: "clamp",
+              easing: MOTION.easeExpoOut,
             });
+            const rowY = interpolate(rowProg, [0, 1], [8, 0]);
+
             return (
               <div
-                key={card.title}
+                key={row.label}
                 style={{
-                  opacity: p,
-                  transform: `translateY(${interpolate(p, [0, 1], [22, 0])}px)`,
-                  backgroundColor: COLORS.surface,
-                  border: `1.5px solid ${card.accent}55`,
-                  borderRadius: 18,
-                  padding: "30px 28px",
+                  borderTop: `1px solid ${COLORS.border}`,
+                  borderBottom:
+                    i === AUDIT_ROWS.length - 1 ? `1px solid ${COLORS.border}` : "none",
+                  padding: "30px 0",
                   display: "flex",
-                  flexDirection: "column",
                   justifyContent: "space-between",
-                  minHeight: 225,
-                  boxShadow: "0 18px 40px rgba(0,0,0,0.42)",
+                  alignItems: "baseline",
+                  opacity: rowProg,
+                  transform: `translateY(${rowY}px)`,
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: 22, fontWeight: 700, color: COLORS.textMuted }}>
-                    {card.title}
-                  </span>
-                  <span
-                    style={{
-                      fontFamily: FONTS.mono,
-                      fontSize: 16,
-                      fontWeight: 800,
-                      color: COLORS.emeraldLight,
-                      backgroundColor: COLORS.emeraldSoft,
-                      borderRadius: 999,
-                      padding: "4px 10px",
-                    }}
-                  >
-                    PASS
-                  </span>
-                </div>
-                <div
+                <span
                   style={{
-                    fontFamily: FONTS.mono,
-                    fontSize: 46,
-                    fontWeight: 900,
-                    color: card.accent,
-                    letterSpacing: "-0.02em",
-                    margin: "14px 0 8px",
+                    fontFamily: FONTS.sans,
+                    fontSize: 23,
+                    fontWeight: 500,
+                    color: COLORS.textSecondary,
                   }}
                 >
-                  {card.metric}
-                </div>
-                <div style={{ fontSize: 20, color: COLORS.textMuted, lineHeight: 1.35 }}>
-                  {card.detail}
-                </div>
+                  {row.label}
+                </span>
+                <span
+                  style={{
+                    fontFamily: FONTS.mono,
+                    fontSize: 23,
+                    fontWeight: 600,
+                    color: COLORS.textPrimary,
+                    letterSpacing: "-0.015em",
+                    ...TABULAR_NUMS,
+                  }}
+                >
+                  {row.value}
+                </span>
               </div>
             );
           })}
         </div>
       </div>
 
-      {/* Part B: Clean Closing Install & CTA Screen */}
-      {frame >= 190 && (
+      {/* Part B: Minimal Clean Install Outro */}
+      {frame >= 176 && (
         <div
           style={{
             position: "absolute",
             inset: 0,
-            opacity: ctaIn,
-            transform: `scale(${interpolate(ctaScale, [0, 1], [0.96, 1])})`,
+            opacity: outroOpacity,
+            transform: `translateY(${outroY}px)`,
             display: "flex",
             flexDirection: "column",
             justifyContent: "center",
-            alignItems: "center",
-            gap: 30,
+            alignItems: "flex-start",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 22 }}>
-            <ShieldLogo size={76} color={COLORS.baseBlue} />
-            <div>
-              <div
-                style={{
-                  fontSize: 78,
-                  fontWeight: 900,
-                  letterSpacing: "-0.035em",
-                  lineHeight: 1,
-                  color: COLORS.text,
-                }}
-              >
-                Pay402{" "}
-                <span style={{ color: COLORS.baseBlueLight, fontFamily: FONTS.mono, fontSize: 44 }}>
-                  {evidence.release.version}
-                </span>
-              </div>
-              <div style={{ fontSize: 28, color: COLORS.textMuted, marginTop: 8 }}>
-                Ship autonomous AI payments on Base — safely bounded from day one.
-              </div>
-            </div>
+          {/* Wordmark */}
+          <div style={{ display: "flex", alignItems: "baseline", gap: 22 }}>
+            <span
+              style={{
+                fontFamily: FONTS.sans,
+                fontSize: 96,
+                fontWeight: 700,
+                letterSpacing: "-0.04em",
+                lineHeight: 1.0,
+                color: COLORS.textPrimary,
+              }}
+            >
+              Pay402
+            </span>
+            <span
+              style={{
+                fontFamily: FONTS.mono,
+                fontSize: 22,
+                fontWeight: 400,
+                color: COLORS.textMeta,
+                ...TABULAR_NUMS,
+              }}
+            >
+              {evidence.release.version}
+            </span>
           </div>
 
-          {/* Install Command Boxes */}
+          {/* Two clean command blocks */}
           <div
             style={{
+              marginTop: 48,
               width: "100%",
-              maxWidth: 1580,
-              display: "grid",
-              gridTemplateColumns: "1.12fr 1fr",
-              gap: 24,
+              maxWidth: 820,
+              display: "flex",
+              flexDirection: "column",
+              gap: 14,
             }}
           >
-            <div
-              style={{
-                backgroundColor: "#0D1322",
-                border: `2px solid #38BDF866`,
-                borderRadius: 18,
-                padding: "26px 30px",
-              }}
-            >
+            {[
+              { cmd: evidence.release.pypiInstall, registry: "PyPI" },
+              { cmd: evidence.release.npmInstall, registry: "npm" },
+            ].map((item) => (
               <div
+                key={item.cmd}
                 style={{
-                  fontFamily: FONTS.mono,
-                  fontSize: 18,
-                  fontWeight: 700,
-                  color: "#38BDF8",
-                  marginBottom: 12,
+                  backgroundColor: COLORS.surface,
+                  border: `1px solid ${COLORS.border}`,
+                  borderRadius: LAYOUT.radius,
+                  padding: "20px 26px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 24,
                 }}
               >
-                PYTHON SDK (PyPI)
+                <div
+                  style={{
+                    fontFamily: FONTS.mono,
+                    fontSize: 22,
+                    fontWeight: 500,
+                    color: COLORS.textPrimary,
+                    whiteSpace: "nowrap",
+                    ...TABULAR_NUMS,
+                  }}
+                >
+                  <span style={{ color: COLORS.textMeta, marginRight: 14 }}>$</span>
+                  {item.cmd}
+                </div>
+                <span
+                  style={{
+                    fontFamily: FONTS.mono,
+                    fontSize: 13,
+                    fontWeight: 500,
+                    letterSpacing: "0.06em",
+                    color: COLORS.textDim,
+                  }}
+                >
+                  {item.registry}
+                </span>
               </div>
-              <div
-                style={{
-                  fontFamily: FONTS.mono,
-                  fontSize: 26,
-                  fontWeight: 800,
-                  color: COLORS.text,
-                  backgroundColor: "#060A12",
-                  border: `1px solid ${COLORS.borderBright}`,
-                  borderRadius: 12,
-                  padding: "18px 22px",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {evidence.release.pypiInstall}
-              </div>
-            </div>
-
-            <div
-              style={{
-                backgroundColor: "#0D1322",
-                border: `2px solid ${COLORS.emerald}66`,
-                borderRadius: 18,
-                padding: "26px 30px",
-              }}
-            >
-              <div
-                style={{
-                  fontFamily: FONTS.mono,
-                  fontSize: 18,
-                  fontWeight: 700,
-                  color: COLORS.emeraldLight,
-                  marginBottom: 12,
-                }}
-              >
-                TYPESCRIPT SDK (npm)
-              </div>
-              <div
-                style={{
-                  fontFamily: FONTS.mono,
-                  fontSize: 26,
-                  fontWeight: 800,
-                  color: COLORS.text,
-                  backgroundColor: "#060A12",
-                  border: `1px solid ${COLORS.borderBright}`,
-                  borderRadius: 12,
-                  padding: "18px 22px",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {evidence.release.npmInstall}
-              </div>
-            </div>
+            ))}
           </div>
 
-          {/* GitHub Repo Banner */}
+          {/* Base Blue accent rule + GitHub URL */}
           <div
             style={{
-              background: "linear-gradient(90deg, rgba(0,82,255,0.22) 0%, rgba(16,185,129,0.22) 100%)",
-              border: `2px solid ${COLORS.baseBlue}88`,
-              borderRadius: 999,
-              padding: "18px 44px",
+              marginTop: 48,
+              width: 32,
+              height: 2,
+              backgroundColor: COLORS.accent,
+            }}
+          />
+          <div
+            style={{
+              marginTop: 18,
               fontFamily: FONTS.mono,
-              fontSize: 34,
-              fontWeight: 800,
-              color: COLORS.text,
-              boxShadow: `0 0 40px ${COLORS.baseBlue}33`,
+              fontSize: 24,
+              fontWeight: 500,
+              color: COLORS.textPrimary,
+              letterSpacing: "-0.01em",
             }}
           >
             {evidence.release.repoShort}
           </div>
-
-          {/* Footer Pills */}
-          <div style={{ display: "flex", gap: 18 }}>
-            {[
-              "MIT License",
-              "Verified on Base Sepolia",
-              "Zero-Custody EIP-3009",
-              "Base Builder Grants",
-            ].map((item) => (
-              <span
-                key={item}
-                style={{
-                  fontFamily: FONTS.mono,
-                  fontSize: 19,
-                  fontWeight: 600,
-                  color: COLORS.textMuted,
-                  backgroundColor: "rgba(17,24,39,0.85)",
-                  border: `1px solid ${COLORS.borderBright}`,
-                  borderRadius: 999,
-                  padding: "8px 20px",
-                }}
-              >
-                {item}
-              </span>
-            ))}
+          <div
+            style={{
+              marginTop: 10,
+              fontFamily: FONTS.mono,
+              fontSize: 14,
+              color: COLORS.textMeta,
+              letterSpacing: "0.06em",
+              textTransform: "uppercase",
+            }}
+          >
+            MIT License · Base Sepolia Verified
           </div>
         </div>
       )}
     </LayoutFrame>
   );
 };
-

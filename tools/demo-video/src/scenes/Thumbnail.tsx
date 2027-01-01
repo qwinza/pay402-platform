@@ -1,8 +1,14 @@
 import React from "react";
 import { AbsoluteFill } from "remotion";
-import { ShieldLogo } from "../components/LayoutFrame";
 import { evidence } from "../data/evidence";
-import { COLORS, FONTS } from "../theme";
+import { COLORS, FONTS, LAYOUT, TABULAR_NUMS } from "../theme";
+
+const FOOTER_METRICS = [
+  { value: "2.15 ms", label: "p95 proxy overhead" },
+  { value: "95 / 100", label: "TOCTOU attacks blocked" },
+  { value: "0 Findings", label: "Slither audit" },
+  { value: "98.5 / 1.5 / 0", label: "Provider / Treasury / Residual" },
+] as const;
 
 export const Thumbnail: React.FC = () => {
   return (
@@ -10,140 +16,286 @@ export const Thumbnail: React.FC = () => {
       style={{
         backgroundColor: COLORS.bg,
         fontFamily: FONTS.sans,
-        color: COLORS.text,
+        color: COLORS.textPrimary,
         overflow: "hidden",
       }}
     >
-      {/* Background grid & radial glows */}
+      {/* Subtle 64px architectural hairline grid — zero radial glows */}
       <AbsoluteFill
         style={{
-          backgroundImage: `linear-gradient(to right, rgba(148,163,184,0.05) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.05) 1px, transparent 1px)`,
-          backgroundSize: "64px 64px",
-        }}
-      />
-      <AbsoluteFill
-        style={{
-          background: `radial-gradient(ellipse 65% 55% at 18% 20%, rgba(0,82,255,0.34) 0%, transparent 65%), radial-gradient(ellipse 55% 55% at 85% 80%, rgba(16,185,129,0.22) 0%, transparent 65%)`,
+          backgroundImage: `linear-gradient(to right, ${COLORS.gridLine} 1px, transparent 1px), linear-gradient(to bottom, ${COLORS.gridLine} 1px, transparent 1px)`,
+          backgroundSize: `${LAYOUT.gridSize}px ${LAYOUT.gridSize}px`,
         }}
       />
 
+      {/* Minimal 2px top edge bar */}
       <div
         style={{
           position: "absolute",
-          inset: 72,
-          display: "flex",
-          flexDirection: "column",
-          justifyContent: "space-between",
+          top: 0,
+          left: 0,
+          right: 0,
+          height: 2,
+          backgroundColor: COLORS.borderSubtle,
         }}
       >
-        {/* Top Row */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
-            <ShieldLogo size={54} color={COLORS.baseBlue} />
-            <span style={{ fontSize: 38, fontWeight: 900, letterSpacing: "-0.025em" }}>Pay402</span>
-            <span
-              style={{
-                fontFamily: FONTS.mono,
-                fontSize: 24,
-                fontWeight: 700,
-                color: COLORS.baseBlueLight,
-                backgroundColor: COLORS.baseBlueSoft,
-                border: `1.5px solid ${COLORS.baseBlue}88`,
-                padding: "6px 18px",
-                borderRadius: 999,
-              }}
-            >
-              {evidence.release.version}
-            </span>
-          </div>
-          <span
-            style={{
-              fontFamily: FONTS.mono,
-              fontSize: 24,
-              fontWeight: 800,
-              color: COLORS.emeraldLight,
-              backgroundColor: COLORS.emeraldSoft,
-              border: `1.5px solid ${COLORS.emerald}88`,
-              padding: "10px 24px",
-              borderRadius: 999,
-            }}
-          >
-            ● LIVE ON BASE SEPOLIA
-          </span>
-        </div>
+        <div
+          style={{
+            height: "100%",
+            width: "34%",
+            backgroundColor: COLORS.accent,
+          }}
+        />
+      </div>
 
-        {/* Hero Headline */}
-        <div>
+      {/* Main 2-column composition (Left 58% / Right 42%) above footer */}
+      <div
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 200,
+          display: "grid",
+          gridTemplateColumns: "58fr 42fr",
+          alignItems: "center",
+        }}
+      >
+        {/* Left Column (58%) */}
+        <div style={{ paddingLeft: 96, paddingRight: 64 }}>
           <div
             style={{
-              fontSize: 108,
-              fontWeight: 900,
-              lineHeight: 1.02,
+              fontFamily: FONTS.mono,
+              fontSize: 18,
+              fontWeight: 500,
+              letterSpacing: "0.1em",
+              color: COLORS.textMeta,
+              marginBottom: 28,
+              ...TABULAR_NUMS,
+            }}
+          >
+            PAY402 · {evidence.release.version} · BASE SEPOLIA
+          </div>
+
+          <h1
+            style={{
+              margin: 0,
+              fontFamily: FONTS.sans,
+              fontSize: 96,
+              fontWeight: 700,
               letterSpacing: "-0.04em",
-              background: "linear-gradient(135deg, #FFFFFF 0%, #93C5FD 55%, #34D399 100%)",
-              WebkitBackgroundClip: "text",
-              WebkitTextFillColor: "transparent",
+              lineHeight: 1.03,
+              color: COLORS.textPrimary,
             }}
           >
             HTTP 402 Gateway
             <br />
             for AI Agents.
-          </div>
-          <div
+          </h1>
+
+          <p
             style={{
-              fontSize: 40,
-              fontWeight: 600,
-              color: COLORS.textMuted,
-              marginTop: 26,
+              margin: "30px 0 0",
+              fontFamily: FONTS.sans,
+              fontSize: 28,
+              fontWeight: 400,
+              lineHeight: 1.38,
+              letterSpacing: "-0.015em",
+              color: COLORS.textSecondary,
+              maxWidth: 760,
             }}
           >
-            Atomic Redis Lua Firewall · Instant Kill-Switch · Stateless EIP-3009 USDC
-          </div>
+            Non-custodial EIP-3009 settlement &amp; atomic wallet firewall.
+          </p>
         </div>
 
-        {/* Bottom Metric Pills */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 22 }}>
-          {[
-            { label: "p95 OVERHEAD", value: "2.15 ms", color: COLORS.emeraldLight },
-            { label: "TOCTOU BLOCKED", value: "5 / 95", color: COLORS.crimsonLight },
-            { label: "SLITHER AUDIT", value: "0H / 0M / 0L", color: COLORS.baseBlueLight },
-            { label: "ON-CHAIN SPLIT", value: "98.5 / 1.5 / 0", color: COLORS.emeraldLight },
-          ].map((m) => (
-            <div
-              key={m.label}
+        {/* Right Column (42%) — Sharp monochrome terminal cropped flush at right edge */}
+        <div
+          style={{
+            height: 540,
+            backgroundColor: COLORS.surface,
+            border: `1px solid ${COLORS.border}`,
+            borderRight: "none",
+            borderRadius: "6px 0 0 6px",
+            display: "flex",
+            flexDirection: "column",
+            overflow: "hidden",
+          }}
+        >
+          {/* Plain tab header — no traffic-light dots */}
+          <div
+            style={{
+              height: 48,
+              borderBottom: `1px solid ${COLORS.border}`,
+              padding: "0 28px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexShrink: 0,
+            }}
+          >
+            <span
               style={{
-                backgroundColor: "rgba(17,24,39,0.92)",
-                border: `1.5px solid ${m.color}66`,
-                borderRadius: 18,
-                padding: "22px 26px",
+                fontFamily: FONTS.mono,
+                fontSize: 15,
+                fontWeight: 500,
+                color: COLORS.textSecondary,
+              }}
+            >
+              edge / pay402-proxy
+            </span>
+            <span
+              style={{
+                fontFamily: FONTS.mono,
+                fontSize: 13,
+                color: COLORS.textDim,
+              }}
+            >
+              base-sepolia
+            </span>
+          </div>
+
+          {/* Protocol trace lines */}
+          <div
+            style={{
+              flex: 1,
+              padding: "40px 36px",
+              fontFamily: FONTS.mono,
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+              ...TABULAR_NUMS,
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 28 }}>
+              <div style={{ fontSize: 18, color: COLORS.textMeta }}>
+                POST /mcp/weather · req_315a27ca
+              </div>
+
+              <div style={{ fontSize: 24, fontWeight: 500, color: COLORS.textPrimary }}>
+                <span style={{ color: COLORS.amber, fontWeight: 700 }}>402</span> Payment Required
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 14,
+                  fontSize: 22,
+                  color: COLORS.textSecondary,
+                }}
+              >
+                <span
+                  style={{
+                    backgroundColor: COLORS.accent,
+                    color: COLORS.textPrimary,
+                    fontSize: 18,
+                    fontWeight: 600,
+                    padding: "3px 10px",
+                    borderRadius: 3,
+                  }}
+                >
+                  EIP-3009
+                </span>
+                <span>Signed · 100,000 µUSDC</span>
+              </div>
+
+              <div style={{ fontSize: 24, fontWeight: 600, color: COLORS.textPrimary }}>
+                <span style={{ color: COLORS.emerald }}>200 OK</span>
+                <span style={{ color: COLORS.textMeta, fontWeight: 400 }}> · </span>
+                <span>2.15 ms</span>
+              </div>
+            </div>
+
+            {/* Sharp Kill-Switch divider & block */}
+            <div
+              style={{
+                borderTop: `1px solid ${COLORS.border}`,
+                paddingTop: 32,
               }}
             >
               <div
                 style={{
-                  fontFamily: FONTS.mono,
-                  fontSize: 18,
-                  fontWeight: 700,
-                  color: COLORS.textSubtle,
+                  borderLeft: `3px solid ${COLORS.vermilion}`,
+                  paddingLeft: 20,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
                 }}
               >
-                {m.label}
-              </div>
-              <div
-                style={{
-                  fontFamily: FONTS.mono,
-                  fontSize: 40,
-                  fontWeight: 900,
-                  color: m.color,
-                  marginTop: 6,
-                }}
-              >
-                {m.value}
+                <div
+                  style={{
+                    fontSize: 22,
+                    fontWeight: 700,
+                    color: COLORS.vermilion,
+                    letterSpacing: "0.02em",
+                  }}
+                >
+                  KILL-SWITCH · 95 / 100 BLOCKED
+                </div>
+                <div style={{ fontSize: 17, color: COLORS.textSubtitle }}>
+                  403 FIREWALL_POLICY_BLOCKED (&lt; 1 ms)
+                </div>
+                <div style={{ fontSize: 15, color: COLORS.textMeta }}>
+                  Atomic Redis Lua · 0 USDC residual
+                </div>
               </div>
             </div>
-          ))}
+          </div>
         </div>
+      </div>
+
+      {/* Footer Strip — 1px top hairline, zero boxes */}
+      <div
+        style={{
+          position: "absolute",
+          left: 96,
+          right: 96,
+          bottom: 64,
+          borderTop: `1px solid ${COLORS.border}`,
+          paddingTop: 30,
+          display: "grid",
+          gridTemplateColumns: "1fr 1.15fr 0.95fr 1.25fr",
+        }}
+      >
+        {FOOTER_METRICS.map((m, idx) => (
+          <div
+            key={m.label}
+            style={{
+              paddingLeft: idx === 0 ? 0 : 34,
+              paddingRight: 20,
+              borderLeft: idx === 0 ? "none" : `1px solid ${COLORS.border}`,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div
+              style={{
+                fontFamily: FONTS.mono,
+                fontSize: 38,
+                fontWeight: 600,
+                letterSpacing: "-0.03em",
+                color: COLORS.textPrimary,
+                lineHeight: 1.05,
+                ...TABULAR_NUMS,
+              }}
+            >
+              {m.value}
+            </div>
+            <div
+              style={{
+                fontFamily: FONTS.sans,
+                fontSize: 18,
+                fontWeight: 400,
+                color: COLORS.textMeta,
+              }}
+            >
+              {m.label}
+            </div>
+          </div>
+        ))}
       </div>
     </AbsoluteFill>
   );
 };
-

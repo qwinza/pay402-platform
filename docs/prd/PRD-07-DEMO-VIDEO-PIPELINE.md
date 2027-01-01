@@ -53,23 +53,34 @@ Mengumpulkan data & bukti asli ke `tools/demo-video/src/data/evidence.json` sert
 
 | Scene | Waktu (Frames) | Visual Utama | Data Terverifikasi yang Ditampilkan | Lower-Third Caption |
 | :--- | :--- | :--- | :--- | :--- |
-| **Scene 1: Hook & Value Prop** | `0:00 – 0:12` (`0–360`) | Intro kinetik: judul **Pay402 `v0.1.0-beta.2`**, diagram arsitektur singkat (`AI Agent -> Rust Proxy -> Redis Lua Firewall -> Base PaymentSplitter`), diikuti pan halus `github-release.png`. | Non-custodial HTTP 402 (x402) Gateway + Agent Wallet Firewall on Base | *"Give AI agents spending power — without risking a wallet drain."* |
-| **Scene 2: Live HTTP 402 -> 200 Flow** | `0:12 – 0:38` (`360–1140`) | Split-screen terminal animasi (kiri: `pay402-agent` Python/TS client, kanan: log `pay402-proxy`). Menunjukkan: (1) request awal -> **`402 Payment Required`** + header `X-PAYMENT-REQUIRED`, (2) auto-sign **EIP-3009** *off-chain*, (3) retry -> **`200 OK`** + `tx_hash`. Highlight badge latensi **`2.15 ms p95`**. | Real header/payload schema dari SDK & `pay402-proxy`; `2.15 ms p95 overhead`, `107k k6 req`, `0% 5xx` | *"Auto-negotiates HTTP 402 with stateless EIP-3009 USDC signing. 2.15 ms p95 overhead."* |
-| **Scene 3: Atomic Wallet Firewall & Kill-Switch** | `0:38 – 0:58` (`1140–1740`) | Split-screen: kiri **Operator Dashboard** (per-call cap, daily cap, tombol **KILL-SWITCH** berubah dari hijau ke merah menyala), kanan terminal agen terkena simulasi *prompt-injection / runaway loop* -> langsung ditolak **`403 BLOCKED`** / `LocalFirewallError` dalam `< 1 ms`. | `100-way replay: 1/99 blocked`; `100-way TOCTOU drain: 5/95 blocked`; Redis Lua atomic enforcement | *"Atomic Redis Lua firewall & instant Kill-Switch stop runaway loops before funds leave."* |
-| **Scene 4: Verified Base Sepolia Settlement** | `0:58 – 1:16` (`1740–2280`) | Tampilan kontrak terverifikasi & transaksi canary di Base Sepolia (screenshot asli atau Verified On-Chain Card), dengan animasi alur pembagian dana (`$0.10 / 100,000 micro-USDC`). | Contract: `0x6d2Ba90D...B316B9B`; Tx: `0x3e2f062a...3498`; Split: Payer `-100,000`, Provider `+98,500 (98.5%)`, Treasury `+1,500 (1.5%)`, Residual `0` | *"Stateless on-chain settlement on Base Sepolia: 98.5% provider, 1.5% treasury, zero custody."* |
-| **Scene 5: DevSecOps Proof & Install CTA** | `1:16 – 1:30` (`2280–2700`) | Grid *security proof* (CI hijau + metrik audit), lalu transisi ke layar penutup bersih dengan kotak perintah install PyPI & npm + URL GitHub. | Slither `0H/0M/0L` · 31 Foundry · 62 Rust + 12,500 proptest · 33 SDK tests (21 Py / 12 TS) · Distroless UID `65532` · 0 HIGH/CRIT Trivy CVEs<br>`pip install "pay402-agent==0.1.0b2"`<br>`npm install @pay402-agent/sdk`<br>`github.com/qwinza/pay402-platform` | *"Open source & live today on PyPI and npm. Built for AI agents on Base."* |
+| **Scene 1: Hook & Value Prop** | `0:00 – 0:12` (`0–360`) | Layout editorial asimetris 12 kolom (`Pay402` + subjudul singkat), diagram alur horizontal 4 node persegi tajam `1px` border dengan garis SVG presisi (`AI Agent` → `Rust Proxy` → `Redis Lua Firewall` → `Base PaymentSplitter`), diikuti `github-release.png` dalam frame browser minimal dengan zoom halus (`1.00 → 1.03`) pada `0:07–0:12`. | Non-custodial HTTP 402 Gateway & Wallet Firewall on Base (`v0.1.0-beta.2`) | *"Give AI agents spending power — without risking a wallet drain."* |
+| **Scene 2: Live HTTP 402 -> 200 Flow** | `0:12 – 0:38` (`360–1140`) | Satu panel terminal editorial 2 kolom dipisah hairline vertikal `1px` tanpa traffic-light dots (`sdk / pay402-agent` dan `edge / pay402-proxy`). Syntax highlighting monokrom ketat (sorot hanya `402`, `EIP-3009`, `200 OK`). Strip metrik tipografis 1 baris di bawah tanpa kotak. | `2.15 ms` p95 proxy overhead · `107,000` k6 requests · `0.00%` 5xx errors | *"Auto-negotiates HTTP 402 with stateless EIP-3009 USDC signing. 2.15 ms p95 overhead."* |
+| **Scene 3: Atomic Wallet Firewall & Kill-Switch** | `0:38 – 0:58` (`1140–1740`) | Split 45/55: kiri control plane monokrom tajam (`research-agent-prod`, bar anggaran `$4.00 / $10.00`, limit per-call `$1.00`, sakelar **Emergency Kill-Switch** berubah solid `#EF4444` tepat pada `0:43` tanpa kedip/glow), kanan stream log monospace berkolom sejajar terpotong tajam pada `403 FIREWALL_POLICY_BLOCKED · KILL_SWITCH_ACTIVE (< 1 ms)` dan `LocalFirewallError`. | `99 / 100 Replay Blocked` · `95 / 100 TOCTOU Blocked` · `Atomic Redis Lua` | *"Atomic Redis Lua firewall & instant Kill-Switch stop runaway loops before funds leave."* |
+| **Scene 4: Verified Base Sepolia Settlement** | `0:58 – 1:16` (`1740–2280`) | **Settlement Receipt / Ledger** bergaya Stripe/Paradigm: metadata kontrak terverifikasi di header, bar proporsi datar 2 warna (Base Blue `#0052FF` provider, `#52525B` treasury), dan tabel akuntansi presisi `tabular-nums`. | Contract: `0x6d2Ba90D...B316B9B`; Tx: `0x3e2f062a...3498`; Payer `-100,000 µUSDC` (`-$0.10`), Provider `+98,500 µUSDC` (`98.5%`), Treasury `+1,500 µUSDC` (`1.5%`), Residual `0 µUSDC` | *"Stateless on-chain settlement on Base Sepolia: 98.5% provider, 1.5% treasury, zero custody."* |
+| **Scene 5: DevSecOps Proof & Install CTA** | `1:16 – 1:30` (`2280–2700`) | `1:16–1:22`: Tabel Verifikasi / Audit Spec Sheet monograf 2 kolom dengan hairline horizontal `1px` (tanpa kartu/badge `PASS`). `1:22–1:30`: Outro minimal (`Pay402`, `v0.1.0-beta.2`, dua command block `$` bersih, URL GitHub). | Slither `0 High / 0 Medium / 0 Low` · Foundry `31 passed` · Rust `62 unit + 12,500 fuzz cases` · SDK `33 passed (21 Python · 12 TS)` · Distroless `UID 65532` (`0 HIGH / CRITICAL Trivy CVEs`)<br>`pip install "pay402-agent==0.1.0b2"`<br>`npm install @pay402-agent/sdk`<br>`github.com/qwinza/pay402-platform` | *"Open source & live today on PyPI and npm. Built for AI agents on Base."* |
 
 ---
 
-## 5. Sistem Desain Visual
-- **Tema:** Dark Mode Engineering (`#0A0D14` background, `#111827` surface cards, `#1F2937` subtle borders).
-- **Aksen Warna:**
-  - Base Blue: `#0052FF` (highlight utama, judul, progres bar)
-  - Success Emerald: `#10B981` (`200 OK`, CI hijau, settlement sukses)
-  - Alert Crimson: `#EF4444` (`402/403`, Kill-Switch aktif, serangan diblokir)
-  - Warning Amber: `#F59E0B` (`HTTP 402` challenge badge)
-- **Tipografi:** Sans-serif modern (`Inter` / system sans) untuk judul & *caption* (ukuran minimal `34px` untuk *lower-third* agar terbaca di layar HP), Monospace (`JetBrains Mono` / `SF Mono` / `Menlo`, minimal `22px`) untuk terminal & alamat kontrak.
-- **Safe Area:** Padding tepi minimal `64px` (kiri/kanan/atas) dan `72px` bawah agar *caption* tidak tertutup kontrol pemutar video X/YouTube.
+## 5. Sistem Desain Visual (Editorial Swiss Infrastructure)
+- **Estetika Referensi:** Vercel, Linear, Stripe, dan Coinbase Developer Platform / Base — monokrom presisi, tinggi *whitespace* (minimal 35–40% area frame kosong bersih).
+- **Aturan Anti-AI-Slop (Wajib):** Dilarang menggunakan *radial/mesh gradient glow* di background, `box-shadow` neon, border berwarna-warni pada kartu, *glassmorphism/blur*, badge pill berulang (`PASS`, `VERIFIED`, dll.), dekorasi 3 titik *traffic-light* macOS, dan emoji/ikon generik.
+- **Palet Monokrom Ketat + 1 Aksen Primer:**
+  - Canvas utama: matte obsidian `#09090B` dengan grid garis tipis `64px` (`rgba(255,255,255,0.035)`).
+  - Surface panel: `#111113`, border tipis `1px solid #27272A`, `border-radius: 6px` maksimal.
+  - Tipografi: `#FAFAFA` (primer), `#E4E4E7` (subtitle/kode), `#A1A1AA` (sekunder), `#71717A` (metadata), `#52525B` (dim).
+  - Aksen primer tunggal: **Base Blue `#0052FF`** (dipakai hemat hanya untuk progress bar `2px` di tepi atas, sorotan `EIP-3009`, bar proporsi provider, dan node aktif).
+  - Warna status semantik (hanya pada state transition nyata): Emerald `#22C55E` (`200 OK` / `SETTLED`), Vermilion `#EF4444` (`KILL-SWITCH` aktif & `403 BLOCKED`), Amber `#F59E0B` (kode status `402`).
+- **Tipografi Editorial (`@remotion/google-fonts`):**
+  - Display & UI: **`Inter`** (`400/500/600/700`), *display headline* dengan *tight tracking* (`letter-spacing: -0.035em` sampai `-0.04em`, `line-height: 1.03–1.05`).
+  - Terminal, metrik, angka, dan alamat: **`JetBrains Mono`** (`400/500/600/700`), semua angka/latensi/micro-USDC wajib `font-variant-numeric: tabular-nums`.
+- **Chrome Minimal:**
+  - Tanpa navbar atas permanen dan tanpa kotak lower-third berbingkai.
+  - Progress bar tipis **`2px`** di tepi paling atas (`#0052FF` di atas `#18181B`).
+  - Penanda bab minimal pojok kiri atas (`01 — ARCHITECTURE`, `13px` uppercase mono `#71717A`, `letter-spacing: 0.12em`).
+  - Subtitle editorial polos tanpa kotak/border di area bawah (`bottom: 56px`, `26px` `#E4E4E7`).
+- **Motion Presisi:** *Easing* `cubic-bezier(0.16, 1, 0.3, 1)` (expo-out) dan spring teredam kritis (`damping: 200`, tanpa memantul).
+- **Safe Area:** Margin horizontal `88px`, area konten `top: 96px` hingga `bottom: 120px`, subtitle `bottom: 56px`.
+- **Thumbnail (`1920x1080`):** Komposisi editorial 2 kolom (kiri 58% headline + subline; kanan 42% panel protokol monokrom terpotong presisi di tepi kanan dengan trace `402` → `EIP-3009` → `200 OK · 2.15 ms` dan blok `KILL-SWITCH · 95 / 100 BLOCKED`), plus footer strip 4 metrik ber-hairline atas (`2.15 ms`, **`95 / 100` TOCTOU attacks blocked**, `0 Findings`, `98.5 / 1.5 / 0`).
 
 ---
 
