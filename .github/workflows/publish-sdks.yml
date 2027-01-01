@@ -10,6 +10,16 @@ on:
         type: boolean
         required: false
         default: true
+      publish_pypi:
+        description: "Publish Python SDK to PyPI (when dry_run is false)"
+        type: boolean
+        required: false
+        default: true
+      publish_npm:
+        description: "Publish TypeScript SDK to npm (when dry_run is false)"
+        type: boolean
+        required: false
+        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -140,7 +150,7 @@ jobs:
   publish-pypi:
     name: Publish pay402-agent to PyPI (OIDC)
     needs: verify-and-build
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.dry_run != true)
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.publish_pypi)
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -161,13 +171,13 @@ jobs:
           packages-dir: dist-python/
 
   publish-npm:
-    name: Publish @pay402/agent to npm (OIDC / Provenance)
+    name: Publish @pay402-agent/sdk to npm (OIDC / Provenance)
     needs: verify-and-build
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.dry_run != true)
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.publish_npm)
     runs-on: ubuntu-latest
     environment:
       name: npm
-      url: https://www.npmjs.com/package/@pay402/agent
+      url: https://www.npmjs.com/package/@pay402-agent/sdk
     permissions:
       contents: read
       id-token: write

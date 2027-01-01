@@ -1,4 +1,4 @@
-# @pay402/agent
+# @pay402-agent/sdk
 
 TypeScript SDK for the [Pay402 Gateway & Agent Wallet Firewall](https://github.com/qwinza/pay402-platform). Enables autonomous AI agents to pay per request over HTTP `402 Payment Required` (REST and MCP JSON-RPC 2.0) using EIP-3009 (`receiveWithAuthorization`) signatures in Base USDC, guarded by a pre-signing `LocalWalletFirewall`.
 
@@ -14,7 +14,7 @@ TypeScript SDK for the [Pay402 Gateway & Agent Wallet Firewall](https://github.c
 Requires Node.js >= 20.0.0.
 
 ```bash
-npm install @pay402/agent
+npm install @pay402-agent/sdk
 ```
 
 ## Quickstart
@@ -25,7 +25,7 @@ import {
   LocalFirewallError,
   LocalWalletFirewall,
   Pay402AgentClient,
-} from "@pay402/agent";
+} from "@pay402-agent/sdk";
 
 const firewall = new LocalWalletFirewall({
   maxPerCallMicro: 100_000n,      // $0.10 USDC

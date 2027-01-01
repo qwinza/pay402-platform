@@ -35,7 +35,7 @@ Membangun lapisan pertahanan finansial berlapis (*defense in depth*) untuk AI Ag
    - `Pay402AgentClient`: wrapper `httpx.AsyncClient` untuk `request`/`get`/`post_json` serta helper khusus **`call_mcp_tool(url, tool_name, arguments)`**.
    - Kriptografi terverifikasi: `compute_request_hash`, `compute_nonce` (wajib cocok vektor Fase 1 `0xf6937c88db0f8dfb00f789887100d993ea6f36a68c752a9c7e7d272bd089135e`), verifikasi ulang `challenge.nonce == compute_nonce(...)` **sebelum menandatangani**, dan EIP-712 `ReceiveWithAuthorization` via `eth-account`.
    - Unit tests lengkap (`pytest`).
-4. **TypeScript Client SDK (`packages/sdk-ts` — paket `@pay402/agent`):**
+4. **TypeScript Client SDK (`packages/sdk-ts` — paket `@pay402-agent/sdk`):**
    - `LocalWalletFirewall`: strict `bigint` mikro-USDC (dilarang memakai `number` untuk uang), daftar izin domain/network/asset, *max-per-call*, *session budget*, *local loop breaker*, mutex antrean async, dan *rollback* pada `502`/`504`.
    - `Pay402AgentClient`: wrapper native `fetch` + helper **`callMcpTool(url, toolName, args)`** menggunakan `viem` untuk ABI encoding 192-byte, `keccak256`, verifikasi `computeNonce` sebelum signing, dan `signTypedData`.
    - Unit tests lengkap (`vitest` / Node test runner) dan `tsc --noEmit` strict mode.
@@ -152,7 +152,7 @@ pay402-platform/
 
 ### 4.2 Local Wallet Firewall & Client SDK Specifications (Python & TypeScript)
 
-Kedua SDK (`pay402_agent` dan `@pay402/agent`) harus menerapkan kontrak keamanan yang setara:
+Kedua SDK (`pay402_agent` dan `@pay402-agent/sdk`) harus menerapkan kontrak keamanan yang setara:
 
 1. **Zero Floating-Point:**
    - Python: seluruh parameter dan penghitungan nominal uang wajib `int` (tolak `float` atau `bool` dengan `TypeError`/`ValueError`).

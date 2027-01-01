@@ -45,7 +45,7 @@ Membangun jalur *end-to-end* pembayaran otonom berbasis **HTTP 402 (`pay402-v1`)
 ### Out-of-Scope (JANGAN Dikerjakan di Fase Ini)
 
 - Implementasi Server-Side Agent Budget Firewall berbasis Redis Lua Script (kuota harian, *loop circuit breaker*, *kill-switch*, whitelist per agen) — **Fase 3**.
-- Pembuatan paket Client SDK Python (`pay402-agent`) dan TypeScript (`@pay402/agent`) — **Fase 3**.
+- Pembuatan paket Client SDK Python (`pay402-agent`) dan TypeScript (`@pay402-agent/sdk`) — **Fase 3**.
 - Pembuatan Dashboard Next.js dan Control Plane API — **Fase 4**.
 - Load testing k6 skala besar dan deploy Base Mainnet — **Fase 5 & Fase 6**.
 

@@ -135,7 +135,7 @@ Executed using `packages/sdk-python` (`Pay402AgentClient` + `LocalWalletFirewall
 - **Summary:** `0 critical`, `2 high`, `0 moderate` (`2 total`, both from a single transitive dependency).
 - **Package:** `ws 8.0.0 - 8.23.3` (transitive dependency of `viem`, `node_modules/ws`).
 - **Advisories:** `GHSA-rx28-c24h-x234`, `GHSA-w7p6-25gg-jppr`, `GHSA-8862-65x6-997w`, `GHSA-25qv-j4h4-x525`.
-- **Reachability / Mitigation:** `@pay402/agent` uses `viem` exclusively for **offline EIP-712 / keccak256 signing** and never opens a WebSocket server or client transport. Automated `npm audit fix --force` proposes downgrading `viem@0.2.1` (breaking); track `viem` upstream bump in Phase 6.
+- **Reachability / Mitigation:** `@pay402-agent/sdk` uses `viem` exclusively for **offline EIP-712 / keccak256 signing** and never opens a WebSocket server or client transport. Automated `npm audit fix --force` proposes downgrading `viem@0.2.1` (breaking); track `viem` upstream bump in Phase 6.
 
 ### 7.3 Rust Workspace (`cargo-audit`)
 - **Status:** `cargo-audit` binary is **not installed** in the local environment.

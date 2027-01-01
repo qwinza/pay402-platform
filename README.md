@@ -15,7 +15,7 @@ Core design guarantees:
 
 ```mermaid
 flowchart LR
-    Agent["AI Agent\n(pay402_agent / @pay402/agent\n+ LocalWalletFirewall)"]
+    Agent["AI Agent\n(pay402_agent / @pay402-agent/sdk\n+ LocalWalletFirewall)"]
     Upstream["Upstream REST / MCP API"]
     Dashboard["Control Plane Dashboard\n(apps/dashboard, Next.js 15)\nDB role: pay402_dashboard"]
 
@@ -165,10 +165,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### TypeScript (`@pay402/agent`)
+### TypeScript (`@pay402-agent/sdk`)
 
 ```ts
-import { LocalWalletFirewall, Pay402AgentClient } from "@pay402/agent";
+import { LocalWalletFirewall, Pay402AgentClient } from "@pay402-agent/sdk";
 
 const firewall = new LocalWalletFirewall({
   maxPerCallMicro: 1_000_000n,
@@ -207,7 +207,7 @@ pay402-platform/
 ├── infra/                  # Docker Compose (dev/prod), distroless Dockerfiles, SQL migrations, Caddy, watchdog
 ├── packages/
 │   ├── sdk-python/         # pay402_agent async client & LocalWalletFirewall
-│   └── sdk-ts/             # @pay402/agent TypeScript client & LocalWalletFirewall
+│   └── sdk-ts/             # @pay402-agent/sdk TypeScript client & LocalWalletFirewall
 ├── services/
 │   ├── proxy/              # Public data-plane reverse proxy & Redis Lua firewall (zero signing keys)
 │   └── settler/            # Isolated settlement worker & AWS KMS signer (sole signing boundary)

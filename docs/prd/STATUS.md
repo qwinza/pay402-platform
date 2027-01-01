@@ -177,7 +177,7 @@ Live deployment, contract verification, and end-to-end EIP-3009 canary settlemen
   - `src/handlers.rs` (policy key extraction w/ zero raw logging, pre-challenge key validation, atomic firewall enforcement + Phase 2 backward-compatible fallback, rollback on RPC/ledger/XADD/upstream failures, `audit_events` + `blocked_firewall` ledger recording, `X-FIREWALL-DAILY-REMAINING` response header on `2xx`).
 - **Python Client SDK (`packages/sdk-python/` — `pay402_agent`, isolated `.venv`):**
   - Removed `.gitkeep`; added `pyproject.toml`, `src/pay402_agent/{__init__.py, errors.py, crypto.py, firewall.py, client.py}`, `tests/{test_crypto.py, test_firewall.py, test_client.py}`.
-- **TypeScript Client SDK (`packages/sdk-ts/` — `@pay402/agent`):**
+- **TypeScript Client SDK (`packages/sdk-ts/` — `@pay402-agent/sdk`):**
   - Removed `.gitkeep`; added `package.json`, `package-lock.json`, `tsconfig.json`, `tsconfig.build.json`, `src/{index.ts, errors.ts, crypto.ts, firewall.ts, client.ts}`, `test/{crypto.test.ts, firewall.test.ts, client.test.ts}`.
 - **Tooling, Config & E2E Tests:** `.gitignore` (Python `.venv/`/cache & TS `dist/`), `.env.example` (`PAY402_REQUIRE_AGENT_POLICY=false`), `Makefile` (`sdk-python-test`, `sdk-ts-test`, `e2e-phase3`), `tests/scripts/e2e-phase2.sh` (seeded `e2e-phase2-policy` for `pk_live_super_secret_should_strip` + FK-safe cleanup), `tests/scripts/{e2e-phase3.sh, e2e_phase3_driver.py, e2e_phase3_ts_driver.mjs}`.
 
