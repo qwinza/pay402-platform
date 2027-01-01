@@ -46,3 +46,9 @@ out/
 .DS_Store
 Thumbs.db
 
+# Demo video pipeline artifacts
+tools/demo-video/node_modules/
+tools/demo-video/out/
+tools/demo-video/public/assets/*.png
+tools/demo-video/public/audio/*.wav
+
