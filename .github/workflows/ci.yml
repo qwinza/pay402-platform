@@ -42,9 +42,8 @@ jobs:
         uses: taiki-e/install-action@cargo-audit
 
       - name: Run cargo-audit
-        # RUSTSEC-2023-0071 (rsa 0.9.10) is pulled into Cargo.lock only via the uncompiled
-        # optional sqlx-mysql feature; Pay402 uses PostgreSQL exclusively.
-        run: cargo audit --ignore RUSTSEC-2023-0071
+        # Unpatchable upstream advisories are documented in .cargo/audit.toml.
+        run: cargo audit
 
       - name: Enforce process isolation & zero-float money invariants
         run: |
@@ -174,7 +173,7 @@ jobs:
           done
 
       - name: Trivy scan pay402-proxy:prod
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: pay402-proxy:prod
           severity: CRITICAL,HIGH
@@ -182,7 +181,7 @@ jobs:
           exit-code: "1"
 
       - name: Trivy scan pay402-settler:prod
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: pay402-settler:prod
           severity: CRITICAL,HIGH
@@ -192,7 +191,7 @@ jobs:
       - name: Trivy scan pay402-dashboard:prod
         # Parity with `npm audit --omit=dev --audit-level=critical` (documented non-reachable
         # build-time postcss HIGH advisory inside Next.js 15; see docs/security/phase5-hardening-report.md).
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: pay402-dashboard:prod
           severity: CRITICAL

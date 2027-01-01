@@ -1,0 +1,11 @@
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing variability; fixed in >= 0.7.6 / >= 0.7.9 unyanked).
+    # Upstream alloy-primitives 1.8.1 and alloy-signer 2.10.0 still depend on k256 ^0.13 /
+    # elliptic-curve ^0.13, which pin crypto-bigint ^0.5 with no 0.5.x backport available.
+    # Production impact is mitigated: services/proxy only verifies public EIP-3009 signatures
+    # (no private keys), and services/settler delegates signing to AWS KMS HSM (k256 only
+    # decodes SPKI public keys and public DER signatures). Remove once alloy upgrades to k256 0.14.
+    "RUSTSEC-2026-0387",
+]
+
