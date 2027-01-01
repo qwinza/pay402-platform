@@ -16,6 +16,34 @@
 
 ---
 
+## Base Sepolia Testnet Verification (Completed 2027-01-01)
+
+Live deployment, contract verification, and end-to-end EIP-3009 canary settlement executed on Base Sepolia (`chainId=84532`) against official Circle USDC (`0x036CbD53842c5426634e7929541eC2318f3dCF7e`). Zero secrets or private keys are recorded in this document or tracked in Git.
+
+- **Network:** Base Sepolia (`chainId=84532`, `https://sepolia.base.org`)
+- **Circle USDC:** `0x036CbD53842c5426634e7929541eC2318f3dCF7e`
+- **PaymentSplitter:** `0x6d2Ba90D5bb071EB8143B9fcE2ad3894Bb316B9B` — [View on BaseScan](https://sepolia.basescan.org/address/0x6d2Ba90D5bb071EB8143B9fcE2ad3894Bb316B9B)
+- **BaseScan Verification:** **Verified** (`Pass - Verified` via Foundry `--verify --verifier etherscan --chain 84532`; confirmed via Etherscan v2 `getabi`: `status=1`, `message=OK`, `abi_len=7303`; also submitted to Sourcify job `539a9503-d775-44fd-9d28-c5fd6d650076`)
+- **On-Chain Constructor State Verified:** `USDC()=0x036cbd53842c5426634e7929541ec2318f3dcf7e`, `treasury()=0x4a0b82ddcdbd30cdfe249e907669c7421a21b7dc`, `owner()=0xde6f9d3892c72890479a3ca1ce01f4e73d6966fa`, `authorizedRelayers(0xdaa494b652468cbe7dbbdb3f8834ec69eefbb281)=true` (see role addresses below), `MAX_FEE_BPS()=500`
+- **Public Role Addresses (non-secret):**
+  - `owner`: `0xde6f9D3892C72890479a3ca1Ce01f4E73d6966fA`
+  - `treasury`: `0x4A0b82dDcdbd30cDfE249e907669C7421a21B7Dc`
+  - `relayer` / `deployer`: `0xDaa494B652468Cbe7dBBdB3f8834EC69eEfBB281` (`0.00010000` → `0.00009308 ETH`, total deploy + canary gas cost `6,918,432,019,651` wei)
+  - `provider`: `0x5e5726F3be5D816796b9DEC08AF2D85b267E880d`
+  - `payer`: `0xf1f4aEb1a9AbE1AF621E930b378b2Bf14b601842`
+- **Canary `$0.10` (`100_000` micro-USDC, `150 bps` fee) Settlement:**
+  - `ledger_id`: `315a27ca-17c1-4bb8-8aae-63a6786ac0a1`
+  - `tx_hash`: `0x3e2f062ade22aa3b1bbddccd1d9097387b3e64e49608b0b814774793f98e3498` — [View on BaseScan](https://sepolia.basescan.org/tx/0x3e2f062ade22aa3b1bbddccd1d9097387b3e64e49608b0b814774793f98e3498)
+  - Receipt: `status=0x1`, `block=79419112`
+  - Exact USDC balance deltas (micro-USDC):
+    - `payer`: `20000000` → `19900000` (**`-100000`**)
+    - `provider`: `0` → `98500` (**`+98500`**)
+    - `treasury`: `0` → `1500` (**`+1500`**)
+    - `splitter`: `0` → `0` (**`0`** — stateless zero balance at rest)
+- **Hygiene:** `make e2e-sepolia` exited `0` with zero secret leaks in service logs; `.env`, `.env.sepolia`, and `apps/dashboard/.env.local` remain gitignored.
+
+---
+
 ## Fase 6 — Production Hardening, KMS/Multisig, CI/CD, Monitoring & Capped Mainnet Launch Readiness (Completed 2027-01-01)
 
 ### Files Created / Modified

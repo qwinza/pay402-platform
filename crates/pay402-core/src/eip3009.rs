@@ -9,7 +9,9 @@ use thiserror::Error;
 use crate::money::{MicroUsdc, MAX_FEE_BPS};
 use crate::protocol::{PaymentProof, PROTOCOL_VERSION};
 
-/// Default EIP-712 domain name matching `MockUSDC.sol` and `docs/protocol/pay402-v1.md` §6.
+/// Default EIP-712 domain name matching local `MockUSDC.sol` and Base Mainnet Circle USDC.
+/// Note: Base Sepolia official Circle USDC (`0x036CbD53842c5426634e7929541eC2318f3dCF7e`)
+/// uses `"USDC"` (version `"2"`).
 pub const DEFAULT_USDC_EIP712_NAME: &str = "USD Coin";
 
 /// Default EIP-712 domain version matching Circle FiatTokenV2 and `MockUSDC.sol`.
@@ -761,5 +763,19 @@ mod tests {
 
         let err = verify_receive_with_authorization(&domain, &expected, &proof, now).unwrap_err();
         assert_eq!(err, Eip3009Error::MalleableSignature);
+    }
+
+    #[test]
+    fn base_sepolia_circle_usdc_domain_separator_matches_onchain() {
+        let domain = Eip3009DomainConfig {
+            name: "USDC".to_owned(),
+            version: "2".to_owned(),
+            chain_id: 84_532,
+            usdc_address: Address::from_str("0x036CbD53842c5426634e7929541eC2318f3dCF7e").unwrap(),
+        };
+        let expected =
+            B256::from_str("0x71f17a3b2ff373b803d70a5a07c046c1a2bc8e89c09ef722fcb047abe94c9818")
+                .unwrap();
+        assert_eq!(domain.to_eip712_domain().separator(), expected);
     }
 }

@@ -8,6 +8,9 @@ FOUNDRY_IMAGE ?= ghcr.io/foundry-rs/foundry:latest
 FOUNDRY_SVM_VOLUME ?= pay402_foundry_svm
 SLITHER_VENV ?= $(HOME)/.local/share/pay402-slither-venv
 DEFAULT_ANVIL_TREASURY ?= 0x70997970C51812dc3A010C7d01b50e0d17dc79C8
+SEPOLIA_RPC_URL ?= https://sepolia.base.org
+SEPOLIA_ENV_FILE ?= .env.sepolia
+SEPOLIA_BROADCAST ?= 1
 
 # Detect genuine Foundry `forge` (avoids colliding with Laravel Forge CLI on PATH).
 DETECT_FOUNDRY = \
@@ -18,7 +21,7 @@ DETECT_FOUNDRY = \
 		FOUNDRY_BIN="$$(dirname "$$(command -v forge)")"; \
 	fi
 
-.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3 dashboard-check dashboard-test dashboard-build e2e-phase4 security-test load-test e2e-agent monitor-test docker-build-prod e2e-phase6
+.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local contracts-deploy-sepolia e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3 dashboard-check dashboard-test dashboard-build e2e-phase4 security-test load-test e2e-agent monitor-test docker-build-prod e2e-phase6 e2e-sepolia
 
 infra-up:
 	docker compose -f $(COMPOSE_FILE) up -d --wait
@@ -229,4 +232,56 @@ docker-build-prod:
 
 e2e-phase6:
 	bash tests/scripts/e2e-phase6.sh
+
+contracts-deploy-sepolia:
+	@set -e; \
+	if [ -f "$(SEPOLIA_ENV_FILE)" ]; then \
+		set -a; . "$(SEPOLIA_ENV_FILE)"; set +a; \
+	fi; \
+	RPC_TARGET="$${RPC_URL:-$(SEPOLIA_RPC_URL)}"; \
+	for var in DEPLOYER_PRIVATE_KEY OWNER_ADDRESS TREASURY_ADDRESS RELAYER_ADDRESS; do \
+		eval "val=\"\$$$${var}:-\""; \
+		if [ -z "$$val" ]; then \
+			echo "ERROR: $$var is not set (populate $(SEPOLIA_ENV_FILE) or export it)." >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	export DEPLOYER_PRIVATE_KEY OWNER_ADDRESS TREASURY_ADDRESS RELAYER_ADDRESS ETHERSCAN_API_KEY; \
+	$(DETECT_FOUNDRY); \
+	run_forge() { \
+		if [ -n "$$FOUNDRY_BIN" ]; then \
+			(cd contracts && "$$FOUNDRY_BIN/forge" "$$@"); \
+		else \
+			docker run --rm --entrypoint "" \
+				-e DEPLOYER_PRIVATE_KEY \
+				-e OWNER_ADDRESS \
+				-e TREASURY_ADDRESS \
+				-e RELAYER_ADDRESS \
+				-e ETHERSCAN_API_KEY \
+				-v "$(CURDIR)/contracts:/work" \
+				-v "$(FOUNDRY_SVM_VOLUME):/home/foundry/.svm" \
+				-w /work $(FOUNDRY_IMAGE) \
+				forge "$$@"; \
+		fi; \
+	}; \
+	echo "=== [1/2] Base Sepolia dry-run simulation (no broadcast) ==="; \
+	run_forge script script/DeployBaseSepolia.s.sol:DeployBaseSepolia \
+		--rpc-url "$$RPC_TARGET" --chain 84532; \
+	if [ "$(SEPOLIA_BROADCAST)" = "1" ] || [ "$(SEPOLIA_BROADCAST)" = "true" ]; then \
+		echo "=== [2/2] Base Sepolia broadcast deployment ==="; \
+		if [ -n "$${ETHERSCAN_API_KEY:-}" ]; then \
+			echo "ETHERSCAN_API_KEY detected: enabling automatic --verify (--verifier etherscan --chain 84532)."; \
+			run_forge script script/DeployBaseSepolia.s.sol:DeployBaseSepolia \
+				--rpc-url "$$RPC_TARGET" --chain 84532 --broadcast --verify --verifier etherscan; \
+		else \
+			echo "NOTICE: ETHERSCAN_API_KEY is empty; deploying without automatic contract verification."; \
+			run_forge script script/DeployBaseSepolia.s.sol:DeployBaseSepolia \
+				--rpc-url "$$RPC_TARGET" --chain 84532 --broadcast; \
+		fi; \
+	else \
+		echo "SEPOLIA_BROADCAST=$(SEPOLIA_BROADCAST): skipping broadcast (dry-run only)."; \
+	fi
+
+e2e-sepolia:
+	bash tests/scripts/e2e-sepolia-canary.sh
 

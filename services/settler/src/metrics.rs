@@ -98,4 +98,3 @@ mod tests {
         assert!(body.contains("pay402_settler_tx_total{outcome=\"dlq\"} 1"));
     }
 }
-
