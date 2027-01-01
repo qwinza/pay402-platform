@@ -37,6 +37,9 @@ pub struct ProxyConfig {
     pub http_request_timeout_secs: u64,
     pub route_cache_ttl_ms: u64,
     pub stream_key: String,
+    pub beta_max_per_tx_micro_usdc: u64,
+    pub beta_global_daily_cap_micro_usdc: u64,
+    pub metrics_bind_addr: Option<SocketAddr>,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -67,6 +70,15 @@ impl fmt::Debug for ProxyConfig {
             .field("http_request_timeout_secs", &self.http_request_timeout_secs)
             .field("route_cache_ttl_ms", &self.route_cache_ttl_ms)
             .field("stream_key", &self.stream_key)
+            .field(
+                "beta_max_per_tx_micro_usdc",
+                &self.beta_max_per_tx_micro_usdc,
+            )
+            .field(
+                "beta_global_daily_cap_micro_usdc",
+                &self.beta_global_daily_cap_micro_usdc,
+            )
+            .field("metrics_bind_addr", &self.metrics_bind_addr)
             .finish()
     }
 }
@@ -151,6 +163,28 @@ impl ProxyConfig {
             });
         }
 
+        let metrics_raw = lookup("PROXY_METRICS_BIND_ADDR")
+            .or_else(|| lookup("METRICS_BIND_ADDR"))
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let metrics_bind_addr = match metrics_raw.as_deref() {
+            None => None,
+            Some(v)
+                if v.eq_ignore_ascii_case("disabled")
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("none") =>
+            {
+                None
+            }
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|e| ConfigError::InvalidVar {
+                        var: "PROXY_METRICS_BIND_ADDR",
+                        reason: e.to_string(),
+                    })?,
+            ),
+        };
+
         Ok(Self {
             bind_addr,
             database_url: required("DATABASE_URL")?,
@@ -171,6 +205,12 @@ impl ProxyConfig {
             http_request_timeout_secs: parse_u64("PROXY_REQUEST_TIMEOUT_SECS", 35)?,
             route_cache_ttl_ms: parse_u64("PAY402_ROUTE_CACHE_TTL_MS", 2_000)?,
             stream_key: parse_or("SETTLEMENT_STREAM_KEY", "stream:settlements"),
+            beta_max_per_tx_micro_usdc: parse_u64("PAY402_BETA_MAX_PER_TX_MICRO_USDC", 10_000_000)?,
+            beta_global_daily_cap_micro_usdc: parse_u64(
+                "PAY402_BETA_GLOBAL_DAILY_CAP_MICRO_USDC",
+                500_000_000,
+            )?,
+            metrics_bind_addr,
         })
     }
 

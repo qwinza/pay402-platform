@@ -3,9 +3,11 @@ mod db;
 mod firewall;
 mod forwarder;
 mod handlers;
+mod metrics;
 mod rpc;
 mod ssrf;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
@@ -23,8 +25,39 @@ use crate::config::ProxyConfig;
 use crate::db::ProxyDb;
 use crate::forwarder::MAX_BODY_BYTES;
 use crate::handlers::{healthz, mcp_handler, rest_root_handler, rest_subpath_handler, AppState};
+use crate::metrics::{build_metrics_router, ProxyMetrics};
 use crate::rpc::ReadOnlyRpcClient;
 use crate::ssrf::build_ssrf_client;
+
+fn derive_healthcheck_url() -> String {
+    if let Ok(explicit) = std::env::var("HEALTHCHECK_URL") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let bind_raw = std::env::var("PROXY_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let normalized = bind_raw
+        .trim()
+        .replace("0.0.0.0:", "127.0.0.1:")
+        .replace("[::]:", "127.0.0.1:");
+    format!("http://{normalized}/healthz")
+}
+
+async fn run_healthcheck() -> i32 {
+    let url = derive_healthcheck_url();
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return 1,
+    };
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => 0,
+        _ => 1,
+    }
+}
 
 fn build_router(state: AppState) -> Router {
     let req_timeout = Duration::from_secs(state.config.http_request_timeout_secs);
@@ -112,6 +145,10 @@ async fn serve_hardened_http1(
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|arg| arg == "--healthcheck") {
+        std::process::exit(run_healthcheck().await);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
@@ -156,15 +193,21 @@ async fn main() {
     .expect("failed to build SSRF-guarded HTTP client");
 
     let bind_addr = config.bind_addr;
+    let metrics_bind_addr = config.metrics_bind_addr;
     let header_read_timeout = Duration::from_secs(config.http_header_read_timeout_secs);
+    let metrics = Arc::new(ProxyMetrics::new());
+
     tracing::info!(
         service = "pay402-proxy",
         protocol = pay402_core::PROTOCOL_VERSION,
         %bind_addr,
+        metrics_bind_addr = ?metrics_bind_addr,
         chain_id = config.chain_id,
         network = %config.network,
         allow_local_upstream = config.allow_local_upstream,
         require_agent_policy = config.require_agent_policy,
+        beta_max_per_tx_micro_usdc = config.beta_max_per_tx_micro_usdc,
+        beta_global_daily_cap_micro_usdc = config.beta_global_daily_cap_micro_usdc,
         header_read_timeout_secs = config.http_header_read_timeout_secs,
         request_timeout_secs = config.http_request_timeout_secs,
         route_cache_ttl_ms = config.route_cache_ttl_ms,
@@ -177,7 +220,26 @@ async fn main() {
         redis,
         rpc,
         http_client,
+        metrics: metrics.clone(),
     };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut metrics_task = None;
+    if let Some(m_addr) = metrics_bind_addr {
+        let m_listener = TcpListener::bind(m_addr)
+            .await
+            .expect("failed to bind proxy internal metrics listener");
+        let m_router = build_metrics_router(metrics);
+        let mut m_rx = shutdown_rx.clone();
+        tracing::info!(service = "pay402-proxy", %m_addr, "starting internal Prometheus /metrics listener");
+        metrics_task = Some(tokio::spawn(async move {
+            let _ = axum::serve(m_listener, m_router)
+                .with_graceful_shutdown(async move {
+                    let _ = m_rx.changed().await;
+                })
+                .await;
+        }));
+    }
 
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -187,9 +249,16 @@ async fn main() {
         listener,
         build_router(state),
         header_read_timeout,
-        shutdown_signal(),
+        async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        },
     )
     .await;
+
+    if let Some(task) = metrics_task {
+        let _ = task.await;
+    }
 }
 
 #[cfg(test)]

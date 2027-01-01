@@ -18,8 +18,31 @@ pub const RESERVE_AND_CHECK_LUA: &str = include_str!("lua/reserve_and_check.lua"
 /// Embedded atomic idempotent daily spend rollback Lua script.
 pub const ROLLBACK_DAILY_SPEND_LUA: &str = include_str!("lua/rollback_daily_spend.lua");
 
+/// Embedded atomic global emergency pause + capped beta daily quota Lua script.
+pub const RESERVE_BETA_CAP_LUA: &str = include_str!("lua/reserve_beta_cap.lua");
+
+/// Embedded atomic idempotent capped beta daily quota rollback Lua script.
+pub const ROLLBACK_BETA_CAP_LUA: &str = include_str!("lua/rollback_beta_cap.lua");
+
+pub const GLOBAL_PAUSED_REDIS_KEY: &str = "fw:global:paused";
 pub const ROLLBACK_GUARD_TTL_SECS: u64 = 3_600;
 pub const DAILY_KEY_TTL_SECS: u64 = 90_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BetaCapReservation {
+    pub daily_key: String,
+    pub request_id: Uuid,
+    pub amount_micro_usdc: MicroUsdc,
+    pub remaining_micro_usdc: MicroUsdc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BetaCapBlock {
+    pub status: StatusCode,
+    pub error_code: ErrorCode,
+    pub reason: &'static str,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirewallReservation {
@@ -99,6 +122,134 @@ pub fn daily_redis_key(policy_id: Uuid, utc_date: &str) -> String {
 
 pub fn rollback_guard_redis_key(request_id: Uuid) -> String {
     format!("fw:rolledback:{request_id}")
+}
+
+pub fn beta_global_daily_redis_key(utc_date: &str) -> String {
+    format!("fw:beta:global_daily:{utc_date}")
+}
+
+pub fn beta_rollback_guard_redis_key(request_id: Uuid) -> String {
+    format!("fw:beta:rolledback:{request_id}")
+}
+
+/// Maps the raw `(code, detail)` tuple returned by `reserve_beta_cap.lua`.
+pub fn parse_beta_cap_lua_result(
+    code: i64,
+    detail: &str,
+) -> Result<Result<MicroUsdc, BetaCapBlock>, FirewallError> {
+    match code {
+        1 => {
+            let remaining = detail.parse::<u64>().map_err(|e| {
+                FirewallError::InvalidResponse(format!(
+                    "expected integer beta remaining_micro_usdc, got '{detail}': {e}"
+                ))
+            })?;
+            Ok(Ok(MicroUsdc::new(remaining)))
+        }
+        -1 => Ok(Err(BetaCapBlock {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            error_code: ErrorCode::GatewayPaused,
+            reason: "GATEWAY_PAUSED",
+            message: "Pay402 gateway is temporarily paused by operator".to_owned(),
+        })),
+        -2 => Ok(Err(BetaCapBlock {
+            status: StatusCode::FORBIDDEN,
+            error_code: ErrorCode::BetaCapExceeded,
+            reason: "BETA_GLOBAL_DAILY_CAP_EXCEEDED",
+            message: "global capped beta daily limit exceeded".to_owned(),
+        })),
+        other => Err(FirewallError::InvalidResponse(format!(
+            "unexpected reserve_beta_cap.lua status code {other}: {detail}"
+        ))),
+    }
+}
+
+/// Checks whether the global emergency pause flag (`fw:global:paused == "1"`) is active.
+/// Fail-closed: any Redis error returns `Err(FirewallError)`.
+pub async fn run_check_global_pause(
+    redis: &mut ConnectionManager,
+    utc_date: &str,
+) -> Result<Result<(), BetaCapBlock>, FirewallError> {
+    let daily_key = beta_global_daily_redis_key(utc_date);
+    let (code, detail): (i64, String) = redis::Script::new(RESERVE_BETA_CAP_LUA)
+        .key(GLOBAL_PAUSED_REDIS_KEY)
+        .key(&daily_key)
+        .arg("0")
+        .arg("0")
+        .arg(DAILY_KEY_TTL_SECS.to_string())
+        .invoke_async(redis)
+        .await?;
+
+    match parse_beta_cap_lua_result(code, &detail)? {
+        Ok(_) => Ok(Ok(())),
+        Err(block) => Ok(Err(block)),
+    }
+}
+
+/// Atomically checks `fw:global:paused` and reserves `amount` against the global beta daily cap.
+/// When `global_daily_cap == 0` (uncapped), still checks global pause and returns `None`.
+pub async fn run_reserve_beta_cap(
+    redis: &mut ConnectionManager,
+    request_id: Uuid,
+    amount_micro_usdc: MicroUsdc,
+    global_daily_cap_micro_usdc: u64,
+    utc_date: &str,
+) -> Result<Result<Option<BetaCapReservation>, BetaCapBlock>, FirewallError> {
+    let daily_key = beta_global_daily_redis_key(utc_date);
+    let (code, detail): (i64, String) = redis::Script::new(RESERVE_BETA_CAP_LUA)
+        .key(GLOBAL_PAUSED_REDIS_KEY)
+        .key(&daily_key)
+        .arg(amount_micro_usdc.as_u64().to_string())
+        .arg(global_daily_cap_micro_usdc.to_string())
+        .arg(DAILY_KEY_TTL_SECS.to_string())
+        .invoke_async(redis)
+        .await?;
+
+    match parse_beta_cap_lua_result(code, &detail)? {
+        Ok(remaining_micro_usdc) => {
+            if global_daily_cap_micro_usdc == 0 || amount_micro_usdc.as_u64() == 0 {
+                Ok(Ok(None))
+            } else {
+                Ok(Ok(Some(BetaCapReservation {
+                    daily_key,
+                    request_id,
+                    amount_micro_usdc,
+                    remaining_micro_usdc,
+                })))
+            }
+        }
+        Err(block) => Ok(Err(block)),
+    }
+}
+
+/// Atomically and idempotently rolls back a previous global beta daily cap reservation.
+pub async fn run_rollback_beta_cap(
+    redis: &mut ConnectionManager,
+    reservation: &BetaCapReservation,
+) -> Result<(bool, MicroUsdc), FirewallError> {
+    let guard_key = beta_rollback_guard_redis_key(reservation.request_id);
+    let (applied_code, updated_str): (i64, String) = redis::Script::new(ROLLBACK_BETA_CAP_LUA)
+        .key(&guard_key)
+        .key(&reservation.daily_key)
+        .arg(reservation.amount_micro_usdc.as_u64().to_string())
+        .arg(ROLLBACK_GUARD_TTL_SECS.to_string())
+        .arg(DAILY_KEY_TTL_SECS.to_string())
+        .invoke_async(redis)
+        .await?;
+
+    if applied_code != 0 && applied_code != 1 {
+        return Err(FirewallError::InvalidResponse(format!(
+            "unexpected rollback_beta_cap.lua status code {applied_code}: {updated_str}"
+        )));
+    }
+
+    let updated = updated_str.parse::<u64>().map_err(|e| {
+        FirewallError::InvalidResponse(format!(
+            "expected integer updated beta daily_micro, got '{updated_str}': {e}"
+        ))
+    })?;
+
+    Ok((applied_code == 1, MicroUsdc::new(updated)))
 }
 
 /// Validates static DB policy invariants before invoking Redis Lua:
@@ -455,6 +606,150 @@ mod tests {
         assert_eq!(daily.reason, "DAILY_LIMIT_EXCEEDED");
 
         assert!(parse_reserve_lua_result(-99, "INVALID_FIREWALL_ARGS").is_err());
+    }
+
+    #[test]
+    fn parse_beta_cap_lua_result_maps_all_codes() {
+        assert_eq!(
+            parse_beta_cap_lua_result(1, "4000000").unwrap().unwrap(),
+            MicroUsdc::new(4_000_000)
+        );
+        let paused = parse_beta_cap_lua_result(-1, "GATEWAY_PAUSED")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(paused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(paused.error_code, ErrorCode::GatewayPaused);
+        assert_eq!(paused.reason, "GATEWAY_PAUSED");
+
+        let exceeded = parse_beta_cap_lua_result(-2, "BETA_GLOBAL_DAILY_CAP_EXCEEDED")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(exceeded.status, StatusCode::FORBIDDEN);
+        assert_eq!(exceeded.error_code, ErrorCode::BetaCapExceeded);
+        assert_eq!(exceeded.reason, "BETA_GLOBAL_DAILY_CAP_EXCEEDED");
+
+        assert!(parse_beta_cap_lua_result(-99, "INVALID_BETA_CAP_ARGS").is_err());
+    }
+
+    #[tokio::test]
+    async fn beta_cap_lua_enforces_pause_cap_and_idempotent_rollback() {
+        let require_redis = std::env::var("PAY402_REQUIRE_REDIS_TESTS").as_deref() == Ok("1");
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
+
+        let client = match redis::Client::open(redis_url.as_str()) {
+            Ok(c) => c,
+            Err(err) if !require_redis => {
+                eprintln!("skipping Redis beta cap Lua test (invalid REDIS_URL): {err}");
+                return;
+            }
+            Err(err) => panic!("REDIS_URL invalid while PAY402_REQUIRE_REDIS_TESTS=1: {err}"),
+        };
+
+        let mut conn = match ConnectionManager::new(client).await {
+            Ok(c) => c,
+            Err(err) if !require_redis => {
+                eprintln!("skipping Redis beta cap Lua test (Redis unreachable): {err}");
+                return;
+            }
+            Err(err) => panic!("Redis unreachable while PAY402_REQUIRE_REDIS_TESTS=1: {err}"),
+        };
+
+        let test_date = format!("2099-99-{}", Uuid::new_v4().simple());
+        let daily_key = beta_global_daily_redis_key(&test_date);
+        let pause_key = format!("fw:global:paused:test:{}", Uuid::new_v4().simple());
+        let req1 = Uuid::new_v4();
+        let req2 = Uuid::new_v4();
+        let guard1 = beta_rollback_guard_redis_key(req1);
+
+        // 1. Reserve 1_500_000 out of 2_000_000 -> remaining 500_000
+        let (c1, d1): (i64, String) = redis::Script::new(RESERVE_BETA_CAP_LUA)
+            .key(&pause_key)
+            .key(&daily_key)
+            .arg("1500000")
+            .arg("2000000")
+            .arg("60")
+            .invoke_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(c1, 1);
+        assert_eq!(d1, "500000");
+
+        // 2. Reserving another 1_000_000 exceeds global cap -> -2
+        let (c2, d2): (i64, String) = redis::Script::new(RESERVE_BETA_CAP_LUA)
+            .key(&pause_key)
+            .key(&daily_key)
+            .arg("1000000")
+            .arg("2000000")
+            .arg("60")
+            .invoke_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(c2, -2);
+        assert_eq!(d2, "BETA_GLOBAL_DAILY_CAP_EXCEEDED");
+
+        // 3. Idempotent rollback returns spent amount to 0 once
+        let res1 = BetaCapReservation {
+            daily_key: daily_key.clone(),
+            request_id: req1,
+            amount_micro_usdc: MicroUsdc::new(1_500_000),
+            remaining_micro_usdc: MicroUsdc::new(500_000),
+        };
+        let (applied1, upd1) = run_rollback_beta_cap(&mut conn, &res1).await.unwrap();
+        assert!(applied1);
+        assert_eq!(upd1, MicroUsdc::ZERO);
+
+        let (applied2, upd2) = run_rollback_beta_cap(&mut conn, &res1).await.unwrap();
+        assert!(!applied2);
+        assert_eq!(upd2, MicroUsdc::ZERO);
+
+        // 4. Pause flag immediately rejects with -1
+        let _: () = redis::cmd("SET")
+            .arg(&pause_key)
+            .arg("1")
+            .arg("EX")
+            .arg(60)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let (c3, d3): (i64, String) = redis::Script::new(RESERVE_BETA_CAP_LUA)
+            .key(&pause_key)
+            .key(&daily_key)
+            .arg("100")
+            .arg("2000000")
+            .arg("60")
+            .invoke_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(c3, -1);
+        assert_eq!(d3, "GATEWAY_PAUSED");
+
+        // 5. After pause cleared, req2 succeeds
+        let _: () = redis::cmd("DEL")
+            .arg(&pause_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let (c4, d4): (i64, String) = redis::Script::new(RESERVE_BETA_CAP_LUA)
+            .key(&pause_key)
+            .key(&daily_key)
+            .arg("1000000")
+            .arg("2000000")
+            .arg("60")
+            .invoke_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(c4, 1);
+        assert_eq!(d4, "1000000");
+
+        let _ = req2;
+        let _: () = redis::cmd("DEL")
+            .arg(&pause_key)
+            .arg(&daily_key)
+            .arg(&guard1)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -1,0 +1,45 @@
+# Pay402 Production TLS Reverse Proxy Template (Caddy 2)
+# Copy to infra/caddy/Caddyfile and replace `pay402.example.com` with your real domain.
+# Internal Prometheus `/metrics` endpoints on ports 9101/9102 are NEVER exposed publicly.
+
+pay402.example.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # Explicitly deny public access to internal metrics endpoints.
+    handle /metrics* {
+        respond "Forbidden" 403
+    }
+
+    # Public Data-Plane Gateway (REST paid routes, MCP JSON-RPC, health probe)
+    handle /p/* {
+        reverse_proxy proxy:8080 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    handle /mcp/* {
+        reverse_proxy proxy:8080 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    handle /healthz {
+        reverse_proxy proxy:8080
+    }
+
+    # Control Plane UI & API Dashboard
+    handle {
+        reverse_proxy dashboard:3000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+}
+

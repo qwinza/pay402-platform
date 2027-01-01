@@ -1,0 +1,240 @@
+# Pay402 Production Capped Beta Stack
+# Strict 3-network isolation:
+#   - dmz_net: Caddy <-> Proxy & Dashboard
+#   - internal_data_net (internal: true): Postgres & Redis <-> Proxy, Settler, Dashboard
+#   - relayer_egress_net: Settler <-> Base RPC & AWS KMS ONLY
+#
+# Never deploy with default/placeholder passwords or local_dev signer mode.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pay402-prod-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pay402_prod}
+      POSTGRES_USER: ${POSTGRES_USER:-pay402}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pay402_prod_pgdata:/var/lib/postgresql/data
+    networks:
+      - internal_data_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pay402} -d ${POSTGRES_DB:-pay402_prod}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1G
+
+  redis:
+    image: redis:7-alpine
+    container_name: pay402-prod-redis
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:?REDIS_PASSWORD is required}",
+      ]
+    volumes:
+      - pay402_prod_redisdata:/data
+    networks:
+      - internal_data_net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  proxy:
+    image: pay402-proxy:prod
+    build:
+      context: ..
+      dockerfile: infra/docker/proxy.Dockerfile
+    container_name: pay402-prod-proxy
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PROXY_BIND_ADDR: 0.0.0.0:8080
+      PROXY_METRICS_BIND_ADDR: 0.0.0.0:9101
+      DATABASE_URL: postgres://${POSTGRES_USER:-pay402}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pay402_prod}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      RPC_URL: ${RPC_URL:?RPC_URL is required}
+      CHAIN_ID: ${CHAIN_ID:-8453}
+      PAY402_NETWORK: ${PAY402_NETWORK:-base-mainnet}
+      USDC_CONTRACT_ADDRESS: ${USDC_CONTRACT_ADDRESS:-0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913}
+      SPLITTER_CONTRACT_ADDRESS: ${SPLITTER_CONTRACT_ADDRESS:?SPLITTER_CONTRACT_ADDRESS is required}
+      USDC_EIP712_NAME: ${USDC_EIP712_NAME:-USD Coin}
+      USDC_EIP712_VERSION: ${USDC_EIP712_VERSION:-2}
+      PAY402_ALLOW_LOCAL_UPSTREAM: "false"
+      PAY402_REQUIRE_AGENT_POLICY: "true"
+      PAY402_BETA_MAX_PER_TX_MICRO_USDC: ${PAY402_BETA_MAX_PER_TX_MICRO_USDC:-10000000}
+      PAY402_BETA_GLOBAL_DAILY_CAP_MICRO_USDC: ${PAY402_BETA_GLOBAL_DAILY_CAP_MICRO_USDC:-500000000}
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      - dmz_net
+      - internal_data_net
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+
+  settler:
+    image: pay402-settler:prod
+    build:
+      context: ..
+      dockerfile: infra/docker/settler.Dockerfile
+    container_name: pay402-prod-settler
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PAY402_ENV: production
+      SETTLER_SIGNER_MODE: aws_kms
+      SETTLER_METRICS_BIND_ADDR: 0.0.0.0:9102
+      DATABASE_URL: postgres://${POSTGRES_USER:-pay402}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pay402_prod}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      RPC_URL: ${RPC_URL:?RPC_URL is required}
+      CHAIN_ID: ${CHAIN_ID:-8453}
+      SPLITTER_CONTRACT_ADDRESS: ${SPLITTER_CONTRACT_ADDRESS:?SPLITTER_CONTRACT_ADDRESS is required}
+      AWS_KMS_KEY_ID: ${AWS_KMS_KEY_ID:?AWS_KMS_KEY_ID is required}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      SETTLER_BETA_MAX_PER_TX_MICRO_USDC: ${SETTLER_BETA_MAX_PER_TX_MICRO_USDC:-10000000}
+      SETTLER_MIN_ETH_BALANCE_WEI: ${SETTLER_MIN_ETH_BALANCE_WEI:-10000000000000000}
+      MAX_GAS_PRICE_GWEI: ${MAX_GAS_PRICE_GWEI:-50}
+      MAX_SETTLE_RETRIES: ${MAX_SETTLE_RETRIES:-3}
+      RETRY_BASE_DELAY_MS: ${RETRY_BASE_DELAY_MS:-500}
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      - internal_data_net
+      - relayer_egress_net
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  dashboard:
+    image: pay402-dashboard:prod
+    build:
+      context: ..
+      dockerfile: infra/docker/dashboard.Dockerfile
+    container_name: pay402-prod-dashboard
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-pay402}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pay402_prod}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      PAY402_GATEWAY_PUBLIC_URL: ${PAY402_GATEWAY_PUBLIC_URL:?PAY402_GATEWAY_PUBLIC_URL is required}
+      PAY402_DEFAULT_NETWORK: ${PAY402_NETWORK:-base-mainnet}
+      PAY402_ALLOW_LOCAL_UPSTREAM: "false"
+      PAY402_COOKIE_SECURE: "true"
+      PAY402_AUTH_LOGIN_MAX_PER_MIN: ${PAY402_AUTH_LOGIN_MAX_PER_MIN:-5}
+      PAY402_AUTH_REGISTER_MAX_PER_MIN: ${PAY402_AUTH_REGISTER_MAX_PER_MIN:-10}
+    networks:
+      - dmz_net
+      - internal_data_net
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /app/.next/cache:rw,noexec,nosuid,size=64m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: pay402-prod-caddy
+    restart: unless-stopped
+    depends_on:
+      proxy:
+        condition: service_healthy
+      dashboard:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - pay402_prod_caddy_data:/data
+      - pay402_prod_caddy_config:/config
+    networks:
+      - dmz_net
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+networks:
+  dmz_net:
+    driver: bridge
+  internal_data_net:
+    driver: bridge
+    internal: true
+  relayer_egress_net:
+    driver: bridge
+
+volumes:
+  pay402_prod_pgdata:
+  pay402_prod_redisdata:
+  pay402_prod_caddy_data:
+  pay402_prod_caddy_config:
+

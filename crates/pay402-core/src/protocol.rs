@@ -150,6 +150,8 @@ pub enum ErrorCode {
     UpstreamError,
     ServiceUnavailable,
     InternalError,
+    BetaCapExceeded,
+    GatewayPaused,
 }
 
 /// Standard JSON error envelope returned by Pay402 endpoints.
@@ -402,6 +404,28 @@ mod tests {
         let resp_val = serde_json::to_value(&resp).expect("to_value");
         assert_eq!(resp_val["status"], "queued");
         assert!(resp_val.get("ledgerId").is_some());
+
+        let beta_cap = ErrorEnvelope {
+            error_code: ErrorCode::BetaCapExceeded,
+            message: "beta cap".to_owned(),
+            request_id: None,
+            reason: Some("BETA_MAX_PER_TX_EXCEEDED".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&beta_cap).expect("to_value")["errorCode"],
+            "BETA_CAP_EXCEEDED"
+        );
+
+        let paused = ErrorEnvelope {
+            error_code: ErrorCode::GatewayPaused,
+            message: "paused".to_owned(),
+            request_id: None,
+            reason: Some("GATEWAY_PAUSED".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&paused).expect("to_value")["errorCode"],
+            "GATEWAY_PAUSED"
+        );
     }
 
     #[test]

@@ -1,0 +1,52 @@
+# Version control
+.git
+.gitignore
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Rust build artifacts
+target/
+**/target/
+
+# Node / pnpm / Next.js artifacts
+node_modules/
+**/node_modules/
+.pnpm-store/
+apps/dashboard/.next/
+apps/dashboard/next-env.d.ts
+packages/sdk-ts/dist/
+*.tsbuildinfo
+
+# Python artifacts
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Foundry artifacts
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# Non-build repository content
+docs/
+packages/
+tests/scripts/
+tests/security/
+tests/load/
+tests/agent-e2e/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+

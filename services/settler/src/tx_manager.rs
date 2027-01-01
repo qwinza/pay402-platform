@@ -54,6 +54,8 @@ pub struct TxManager<S: SettlementSigner> {
     rpc_url: Url,
     splitter_address: Address,
     max_gas_price_wei: u128,
+    beta_max_per_tx_micro_usdc: u64,
+    min_eth_balance_wei: u128,
     signer: S,
 }
 
@@ -62,6 +64,8 @@ impl<S: SettlementSigner> TxManager<S> {
         rpc_url_str: &str,
         splitter_address: Address,
         max_gas_price_gwei: u64,
+        beta_max_per_tx_micro_usdc: u64,
+        min_eth_balance_wei: u128,
         signer: S,
     ) -> Result<Self, TxError> {
         let rpc_url = Url::parse(rpc_url_str).map_err(|e| TxError::Permanent {
@@ -73,6 +77,8 @@ impl<S: SettlementSigner> TxManager<S> {
             rpc_url,
             splitter_address,
             max_gas_price_wei,
+            beta_max_per_tx_micro_usdc,
+            min_eth_balance_wei,
             signer,
         })
     }
@@ -94,6 +100,18 @@ impl<S: SettlementSigner> TxManager<S> {
             return Err(TxError::Permanent {
                 code: "ZERO_AMOUNT",
                 message: "amount_micro_usdc must be greater than zero".to_owned(),
+            });
+        }
+        if self.beta_max_per_tx_micro_usdc > 0
+            && event.amount_micro_usdc.as_u64() > self.beta_max_per_tx_micro_usdc
+        {
+            return Err(TxError::Permanent {
+                code: "SETTLER_BETA_CAP_EXCEEDED",
+                message: format!(
+                    "amount_micro_usdc {} exceeds settler beta cap {}",
+                    event.amount_micro_usdc.as_u64(),
+                    self.beta_max_per_tx_micro_usdc
+                ),
             });
         }
 
@@ -130,6 +148,30 @@ impl<S: SettlementSigner> TxManager<S> {
         let provider = ProviderBuilder::new()
             .wallet(self.signer.ethereum_wallet())
             .connect_http(self.rpc_url.clone());
+
+        if self.min_eth_balance_wei > 0 {
+            let relayer_addr = self.signer.address();
+            let balance = provider
+                .get_balance(relayer_addr)
+                .await
+                .map_err(|e| classify_rpc_error(e.to_string()))?;
+            let min_bal = U256::from(self.min_eth_balance_wei);
+            if balance < min_bal {
+                tracing::error!(
+                    relayer = %relayer_addr,
+                    balance_wei = %balance,
+                    min_eth_balance_wei = self.min_eth_balance_wei,
+                    "RELAYER_LOW_ETH_BALANCE: postponing settlement until relayer is topped up"
+                );
+                return Err(TxError::Transient {
+                    code: "RELAYER_LOW_ETH_BALANCE",
+                    message: format!(
+                        "relayer ETH balance {balance} wei is below minimum {} wei",
+                        self.min_eth_balance_wei
+                    ),
+                });
+            }
+        }
 
         let gas_price = provider
             .get_gas_price()

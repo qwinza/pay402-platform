@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy_primitives::{Address, B256, U256};
@@ -27,11 +28,13 @@ use uuid::Uuid;
 use crate::config::ProxyConfig;
 use crate::db::{AgentPolicyRecord, NewAuditEvent, NewLedgerRow, PaidRouteRecord, ProxyDb};
 use crate::firewall::{
-    constant_time_eq, run_reserve_and_check, run_rollback_daily_spend, sha256_policy_key,
-    unix_now_ms, utc_date_key, validate_static_policy, FirewallBlock, FirewallReservation,
+    constant_time_eq, run_check_global_pause, run_reserve_and_check, run_reserve_beta_cap,
+    run_rollback_beta_cap, run_rollback_daily_spend, sha256_policy_key, unix_now_ms, utc_date_key,
+    validate_static_policy, BetaCapBlock, BetaCapReservation, FirewallBlock, FirewallReservation,
     ReserveCheckParams,
 };
 use crate::forwarder::{build_target_url, forward_request, ForwardError, ForwardParams};
+use crate::metrics::ProxyMetrics;
 use crate::rpc::ReadOnlyRpcClient;
 
 const CHALLENGE_TTL_SECS: u64 = 60;
@@ -44,6 +47,7 @@ pub struct AppState {
     pub redis: ConnectionManager,
     pub rpc: ReadOnlyRpcClient,
     pub http_client: reqwest::Client,
+    pub metrics: Arc<ProxyMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,12 +205,13 @@ async fn record_firewall_block(
     }
 }
 
-async fn rollback_if_reserved(
+async fn rollback_all_reservations(
     redis: &mut ConnectionManager,
-    reservation: Option<&FirewallReservation>,
+    firewall_reservation: Option<&FirewallReservation>,
+    beta_reservation: Option<&BetaCapReservation>,
     request_id: Uuid,
 ) {
-    if let Some(res) = reservation {
+    if let Some(res) = firewall_reservation {
         match run_rollback_daily_spend(redis, res).await {
             Ok((applied, updated_daily)) => {
                 tracing::info!(
@@ -223,6 +228,25 @@ async fn rollback_if_reserved(
                     policy_id = %res.policy_id,
                     error = %err,
                     "failed to rollback daily firewall spend"
+                );
+            }
+        }
+    }
+    if let Some(res) = beta_reservation {
+        match run_rollback_beta_cap(redis, res).await {
+            Ok((applied, updated_global)) => {
+                tracing::info!(
+                    %request_id,
+                    applied,
+                    updated_beta_daily_micro = updated_global.as_u64(),
+                    "rolled back global beta daily cap reservation"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    %request_id,
+                    error = %err,
+                    "failed to rollback global beta daily cap reservation"
                 );
             }
         }
@@ -269,7 +293,10 @@ pub async fn rest_root_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_rest(state, slug, None, method, uri, headers, body).await
+    let metrics = state.metrics.clone();
+    let resp = handle_rest(state, slug, None, method, uri, headers, body).await;
+    metrics.record_request("rest", resp.status().as_u16());
+    resp
 }
 
 pub async fn rest_subpath_handler(
@@ -280,7 +307,10 @@ pub async fn rest_subpath_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_rest(state, slug, Some(rest), method, uri, headers, body).await
+    let metrics = state.metrics.clone();
+    let resp = handle_rest(state, slug, Some(rest), method, uri, headers, body).await;
+    metrics.record_request("rest", resp.status().as_u16());
+    resp
 }
 
 async fn handle_rest(
@@ -363,6 +393,20 @@ async fn handle_rest(
 pub async fn mcp_handler(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let metrics = state.metrics.clone();
+    let resp = handle_mcp(state, slug, method, uri, headers, body).await;
+    metrics.record_request("mcp", resp.status().as_u16());
+    resp
+}
+
+async fn handle_mcp(
+    state: AppState,
+    slug: String,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -555,9 +599,60 @@ async fn process_paid_request(
     let current_request_hash_hex = format!("{current_request_hash:#x}");
     let payee_hex = format!("{:#x}", state.config.splitter_address);
     let raw_policy_key = extract_policy_key_header(&headers).map(str::to_owned);
+    let utc_date = utc_date_key();
+
+    // Global emergency pause check (fail-closed) before issuing challenge or verifying proof.
+    match run_check_global_pause(&mut state.redis, &utc_date).await {
+        Ok(Ok(())) => {}
+        Ok(Err(BetaCapBlock {
+            status,
+            error_code,
+            reason,
+            message,
+        })) => {
+            state.metrics.record_beta_cap_block(reason);
+            return error_response_with_reason(
+                status,
+                error_code,
+                message,
+                Some(request_id),
+                Some(reason),
+            );
+        }
+        Err(err) => {
+            tracing::error!(%request_id, error = %err, "global pause check failed (fail closed)");
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::ServiceUnavailable,
+                "gateway state store unavailable",
+                Some(request_id),
+            );
+        }
+    }
+
+    // Capped Beta per-transaction ceiling check.
+    if state.config.beta_max_per_tx_micro_usdc > 0
+        && amount.as_u64() > state.config.beta_max_per_tx_micro_usdc
+    {
+        state
+            .metrics
+            .record_beta_cap_block("BETA_MAX_PER_TX_EXCEEDED");
+        return error_response_with_reason(
+            StatusCode::FORBIDDEN,
+            ErrorCode::BetaCapExceeded,
+            format!(
+                "request price {} exceeds capped beta per-tx limit {}",
+                amount.as_u64(),
+                state.config.beta_max_per_tx_micro_usdc
+            ),
+            Some(request_id),
+            Some("BETA_MAX_PER_TX_EXCEEDED"),
+        );
+    }
 
     let Some(raw_payment_header) = extract_payment_header(&headers) else {
         if state.config.require_agent_policy && raw_policy_key.is_none() {
+            state.metrics.record_firewall_block("POLICY_KEY_REQUIRED");
             record_firewall_block(
                 &state.db,
                 &route,
@@ -585,6 +680,7 @@ async fn process_paid_request(
             match lookup_policy_constant_time(&state.db, raw_key).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
+                    state.metrics.record_firewall_block("INVALID_POLICY_KEY");
                     record_firewall_block(
                         &state.db,
                         &route,
@@ -682,6 +778,7 @@ async fn process_paid_request(
                 .ok()
                 .flatten()
                 .map(|p| p.id);
+            state.metrics.record_firewall_block("NONCE_REPLAY_DETECTED");
             record_firewall_block(
                 &state.db,
                 &route,
@@ -804,6 +901,62 @@ async fn process_paid_request(
 
     let payer_hex = format!("{:#x}", verified.from);
 
+    // 4b. Re-verify per-tx beta cap & atomically reserve global beta daily cap.
+    if state.config.beta_max_per_tx_micro_usdc > 0
+        && challenge.amount_micro_usdc.as_u64() > state.config.beta_max_per_tx_micro_usdc
+    {
+        state
+            .metrics
+            .record_beta_cap_block("BETA_MAX_PER_TX_EXCEEDED");
+        return error_response_with_reason(
+            StatusCode::FORBIDDEN,
+            ErrorCode::BetaCapExceeded,
+            format!(
+                "request price {} exceeds capped beta per-tx limit {}",
+                challenge.amount_micro_usdc.as_u64(),
+                state.config.beta_max_per_tx_micro_usdc
+            ),
+            Some(request_id),
+            Some("BETA_MAX_PER_TX_EXCEEDED"),
+        );
+    }
+
+    let beta_reservation: Option<BetaCapReservation> = match run_reserve_beta_cap(
+        &mut state.redis,
+        request_id,
+        challenge.amount_micro_usdc,
+        state.config.beta_global_daily_cap_micro_usdc,
+        &utc_date,
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(BetaCapBlock {
+            status,
+            error_code,
+            reason,
+            message,
+        })) => {
+            state.metrics.record_beta_cap_block(reason);
+            return error_response_with_reason(
+                status,
+                error_code,
+                message,
+                Some(request_id),
+                Some(reason),
+            );
+        }
+        Err(err) => {
+            tracing::error!(%request_id, error = %err, "redis beta cap script failed (fail closed)");
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::ServiceUnavailable,
+                "beta cap state store unavailable",
+                Some(request_id),
+            );
+        }
+    };
+
     // 5. Server-Side Atomic Wallet Firewall (when policy key present or required),
     //    or Phase 2 backward-compatible nonce lock when policy key absent & optional.
     let mut active_policy_id: Option<Uuid> = None;
@@ -813,6 +966,14 @@ async fn process_paid_request(
         let policy = match lookup_policy_constant_time(&state.db, raw_key).await {
             Ok(Some(p)) => p,
             Ok(None) => {
+                rollback_all_reservations(
+                    &mut state.redis,
+                    None,
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
+                state.metrics.record_firewall_block("INVALID_POLICY_KEY");
                 record_firewall_block(
                     &state.db,
                     &route,
@@ -836,6 +997,13 @@ async fn process_paid_request(
                 );
             }
             Err(err) => {
+                rollback_all_reservations(
+                    &mut state.redis,
+                    None,
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
                 tracing::error!(%request_id, error = %err, "policy lookup failed (fail closed)");
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -862,6 +1030,14 @@ async fn process_paid_request(
                 reason,
                 message,
             }) => {
+                rollback_all_reservations(
+                    &mut state.redis,
+                    None,
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
+                state.metrics.record_firewall_block(reason);
                 record_firewall_block(
                     &state.db,
                     &route,
@@ -886,7 +1062,6 @@ async fn process_paid_request(
             }
         };
 
-        let utc_date = utc_date_key();
         match run_reserve_and_check(
             &mut state.redis,
             ReserveCheckParams {
@@ -915,6 +1090,14 @@ async fn process_paid_request(
                 reason,
                 message,
             })) => {
+                rollback_all_reservations(
+                    &mut state.redis,
+                    None,
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
+                state.metrics.record_firewall_block(reason);
                 record_firewall_block(
                     &state.db,
                     &route,
@@ -938,6 +1121,13 @@ async fn process_paid_request(
                 );
             }
             Err(err) => {
+                rollback_all_reservations(
+                    &mut state.redis,
+                    None,
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
                 tracing::error!(%request_id, %policy_id, error = %err, "redis firewall script failed (fail closed)");
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -948,6 +1138,14 @@ async fn process_paid_request(
             }
         }
     } else if state.config.require_agent_policy {
+        rollback_all_reservations(
+            &mut state.redis,
+            None,
+            beta_reservation.as_ref(),
+            request_id,
+        )
+        .await;
+        state.metrics.record_firewall_block("POLICY_KEY_REQUIRED");
         record_firewall_block(
             &state.db,
             &route,
@@ -982,6 +1180,13 @@ async fn process_paid_request(
         {
             Ok(v) => v,
             Err(err) => {
+                rollback_all_reservations(
+                    &mut state.redis,
+                    None,
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
                 tracing::error!(%request_id, error = %err, "redis atomic replay lock failed (fail closed)");
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -993,6 +1198,13 @@ async fn process_paid_request(
         };
 
         if matches!(lock_res, RedisValue::Nil) {
+            rollback_all_reservations(
+                &mut state.redis,
+                None,
+                beta_reservation.as_ref(),
+                request_id,
+            )
+            .await;
             return error_response(
                 StatusCode::CONFLICT,
                 ErrorCode::NonceReplayDetected,
@@ -1011,7 +1223,13 @@ async fn process_paid_request(
         Ok(b) => b,
         Err(err) => {
             tracing::error!(%request_id, error = %err, "RPC balanceOf check failed (fail closed)");
-            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+            rollback_all_reservations(
+                &mut state.redis,
+                firewall_reservation.as_ref(),
+                beta_reservation.as_ref(),
+                request_id,
+            )
+            .await;
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::ServiceUnavailable,
@@ -1021,7 +1239,13 @@ async fn process_paid_request(
         }
     };
     if balance < U256::from(challenge.amount_micro_usdc.as_u64()) {
-        rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+        rollback_all_reservations(
+            &mut state.redis,
+            firewall_reservation.as_ref(),
+            beta_reservation.as_ref(),
+            request_id,
+        )
+        .await;
         return error_response(
             StatusCode::PAYMENT_REQUIRED,
             ErrorCode::PaymentInvalidProof,
@@ -1038,7 +1262,13 @@ async fn process_paid_request(
         Ok(used) => used,
         Err(err) => {
             tracing::error!(%request_id, error = %err, "RPC authorizationState check failed (fail closed)");
-            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+            rollback_all_reservations(
+                &mut state.redis,
+                firewall_reservation.as_ref(),
+                beta_reservation.as_ref(),
+                request_id,
+            )
+            .await;
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::ServiceUnavailable,
@@ -1048,7 +1278,13 @@ async fn process_paid_request(
         }
     };
     if auth_used {
-        rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+        rollback_all_reservations(
+            &mut state.redis,
+            firewall_reservation.as_ref(),
+            beta_reservation.as_ref(),
+            request_id,
+        )
+        .await;
         return error_response(
             StatusCode::CONFLICT,
             ErrorCode::NonceReplayDetected,
@@ -1099,8 +1335,13 @@ async fn process_paid_request(
 
             if let Err(err) = state.db.insert_ledger(&ledger_row).await {
                 tracing::error!(%request_id, %ledger_id, error = %err, "failed to insert settling ledger row");
-                rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id)
-                    .await;
+                rollback_all_reservations(
+                    &mut state.redis,
+                    firewall_reservation.as_ref(),
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     ErrorCode::ServiceUnavailable,
@@ -1131,9 +1372,10 @@ async fn process_paid_request(
                 Ok(j) => j,
                 Err(err) => {
                     tracing::error!(%request_id, %ledger_id, error = %err, "failed to serialize settlement event");
-                    rollback_if_reserved(
+                    rollback_all_reservations(
                         &mut state.redis,
                         firewall_reservation.as_ref(),
+                        beta_reservation.as_ref(),
                         request_id,
                     )
                     .await;
@@ -1156,8 +1398,13 @@ async fn process_paid_request(
 
             if let Err(err) = xadd_res {
                 tracing::error!(%request_id, %ledger_id, error = %err, "failed to XADD settlement event");
-                rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id)
-                    .await;
+                rollback_all_reservations(
+                    &mut state.redis,
+                    firewall_reservation.as_ref(),
+                    beta_reservation.as_ref(),
+                    request_id,
+                )
+                .await;
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     ErrorCode::ServiceUnavailable,
@@ -1205,7 +1452,13 @@ async fn process_paid_request(
             resp
         }
         Ok(upstream) => {
-            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+            rollback_all_reservations(
+                &mut state.redis,
+                firewall_reservation.as_ref(),
+                beta_reservation.as_ref(),
+                request_id,
+            )
+            .await;
             let upstream_code = upstream.status.as_u16();
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
@@ -1243,7 +1496,13 @@ async fn process_paid_request(
         }
         Err(ForwardError::SsrfBlocked(err)) => {
             tracing::warn!(%request_id, error = %err, "SSRF guard blocked upstream");
-            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+            rollback_all_reservations(
+                &mut state.redis,
+                firewall_reservation.as_ref(),
+                beta_reservation.as_ref(),
+                request_id,
+            )
+            .await;
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
                 request_id,
@@ -1272,7 +1531,13 @@ async fn process_paid_request(
             )
         }
         Err(ForwardError::Timeout) => {
-            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+            rollback_all_reservations(
+                &mut state.redis,
+                firewall_reservation.as_ref(),
+                beta_reservation.as_ref(),
+                request_id,
+            )
+            .await;
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
                 request_id,
@@ -1302,7 +1567,13 @@ async fn process_paid_request(
         }
         Err(err) => {
             tracing::warn!(%request_id, error = %err, "upstream transport failure");
-            rollback_if_reserved(&mut state.redis, firewall_reservation.as_ref(), request_id).await;
+            rollback_all_reservations(
+                &mut state.redis,
+                firewall_reservation.as_ref(),
+                beta_reservation.as_ref(),
+                request_id,
+            )
+            .await;
             let ledger_row = NewLedgerRow {
                 id: ledger_id,
                 request_id,

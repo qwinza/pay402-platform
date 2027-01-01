@@ -1,19 +1,23 @@
 mod config;
 mod db;
+mod metrics;
 mod signer;
 mod tx_manager;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use pay402_core::SettlementEvent;
 use redis::aio::ConnectionManager;
 use redis::streams::{StreamReadOptions, StreamReadReply};
 use redis::{AsyncCommands, Value as RedisValue};
+use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::SettlerConfig;
+use crate::config::{SettlerConfig, SignerMode};
 use crate::db::{NewSettlementEvent, SettlerDb};
-use crate::signer::LocalPrivateKeySigner;
+use crate::metrics::{build_metrics_router, SettlerMetrics};
+use crate::signer::{AwsKmsConfig, AwsKmsSigner, LocalPrivateKeySigner, RelayerSigner};
 use crate::tx_manager::{TxError, TxManager};
 
 async fn ensure_consumer_group(
@@ -80,7 +84,8 @@ async fn process_message(
     cfg: &SettlerConfig,
     db: &SettlerDb,
     redis_cmd: &mut ConnectionManager,
-    tx_manager: &TxManager<LocalPrivateKeySigner>,
+    tx_manager: &TxManager<RelayerSigner>,
+    metrics: &SettlerMetrics,
     message_id: &str,
     raw_payload: &str,
 ) {
@@ -97,6 +102,7 @@ async fn process_message(
                 &err.to_string(),
             )
             .await;
+            metrics.inc_dlq();
             ack_message(redis_cmd, &cfg.stream_key, &cfg.consumer_group, message_id).await;
             return;
         }
@@ -166,6 +172,7 @@ async fn process_message(
                     attempt_number,
                     "settlement confirmed on-chain"
                 );
+                metrics.inc_settled();
                 ack_message(redis_cmd, &cfg.stream_key, &cfg.consumer_group, message_id).await;
                 return;
             }
@@ -200,6 +207,7 @@ async fn process_message(
                     &message,
                 )
                 .await;
+                metrics.inc_dlq();
                 ack_message(redis_cmd, &cfg.stream_key, &cfg.consumer_group, message_id).await;
                 return;
             }
@@ -245,10 +253,12 @@ async fn process_message(
                         &message,
                     )
                     .await;
+                    metrics.inc_dlq();
                     ack_message(redis_cmd, &cfg.stream_key, &cfg.consumer_group, message_id).await;
                     return;
                 }
 
+                metrics.inc_retrying();
                 let backoff_ms = cfg
                     .retry_base_delay_ms
                     .saturating_mul(1u64 << retry_idx.min(6));
@@ -289,19 +299,118 @@ async fn shutdown_signal() {
     }
 }
 
+async fn run_healthcheck() -> i32 {
+    if let Ok(explicit) = std::env::var("HEALTHCHECK_URL") {
+        let url = explicit.trim();
+        if !url.is_empty() {
+            return probe_http_health(url).await;
+        }
+    }
+    if let Ok(bind_raw) =
+        std::env::var("SETTLER_METRICS_BIND_ADDR").or_else(|_| std::env::var("METRICS_BIND_ADDR"))
+    {
+        let trimmed = bind_raw.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("disabled")
+            && !trimmed.eq_ignore_ascii_case("off")
+            && !trimmed.eq_ignore_ascii_case("none")
+        {
+            let normalized = trimmed
+                .replace("0.0.0.0:", "127.0.0.1:")
+                .replace("[::]:", "127.0.0.1:");
+            return probe_http_health(&format!("http://{normalized}/healthz")).await;
+        }
+    }
+    if let Ok(redis_url) = std::env::var("REDIS_URL") {
+        if let Ok(client) = redis::Client::open(redis_url.as_str()) {
+            if let Ok(Ok(mut conn)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.get_multiplexed_async_connection(),
+            )
+            .await
+            {
+                let pong: Result<String, _> = redis::cmd("PING").query_async(&mut conn).await;
+                if matches!(pong.as_deref(), Ok("PONG")) {
+                    return 0;
+                }
+            }
+        }
+    }
+    1
+}
+
+async fn probe_http_health(url: &str) -> i32 {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return 1,
+    };
+    match client.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => 0,
+        _ => 1,
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|arg| arg == "--healthcheck") {
+        std::process::exit(run_healthcheck().await);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
     let cfg = SettlerConfig::from_env().expect("invalid settler configuration");
-    let signer = LocalPrivateKeySigner::from_hex(&cfg.relayer_private_key, cfg.chain_id)
-        .expect("invalid RELAYER_PRIVATE_KEY");
+    let signer = match cfg.signer_mode {
+        SignerMode::LocalDev => {
+            let pk = cfg
+                .relayer_private_key
+                .as_deref()
+                .expect("RELAYER_PRIVATE_KEY required in local_dev mode");
+            RelayerSigner::Local(
+                LocalPrivateKeySigner::from_hex(pk, cfg.chain_id)
+                    .expect("invalid RELAYER_PRIVATE_KEY"),
+            )
+        }
+        SignerMode::AwsKms => {
+            let endpoint_url = cfg
+                .aws_kms_endpoint_url
+                .clone()
+                .unwrap_or_else(|| format!("https://kms.{}.amazonaws.com", cfg.aws_region));
+            let kms_cfg = AwsKmsConfig {
+                key_id: cfg
+                    .aws_kms_key_id
+                    .clone()
+                    .expect("AWS_KMS_KEY_ID required in aws_kms mode"),
+                region: cfg.aws_region.clone(),
+                endpoint_url,
+                access_key_id: cfg
+                    .aws_access_key_id
+                    .clone()
+                    .expect("AWS_ACCESS_KEY_ID required in aws_kms mode"),
+                secret_access_key: cfg
+                    .aws_secret_access_key
+                    .clone()
+                    .expect("AWS_SECRET_ACCESS_KEY required in aws_kms mode"),
+                session_token: cfg.aws_session_token.clone(),
+            };
+            RelayerSigner::AwsKms(
+                AwsKmsSigner::new(kms_cfg, cfg.chain_id)
+                    .await
+                    .expect("failed to initialize AWS KMS signer"),
+            )
+        }
+    };
+
     let tx_manager = TxManager::new(
         &cfg.rpc_url,
         cfg.splitter_address,
         cfg.max_gas_price_gwei,
+        cfg.beta_max_per_tx_micro_usdc,
+        cfg.min_eth_balance_wei,
         signer,
     )
     .expect("failed to initialize TxManager");
@@ -323,9 +432,33 @@ async fn main() {
         .await
         .expect("failed to ensure Redis consumer group");
 
+    let metrics = Arc::new(SettlerMetrics::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut metrics_task = None;
+    if let Some(m_addr) = cfg.metrics_bind_addr {
+        let m_listener = TcpListener::bind(m_addr)
+            .await
+            .expect("failed to bind settler internal metrics listener");
+        let m_router = build_metrics_router(metrics.clone());
+        let mut m_rx = shutdown_rx.clone();
+        tracing::info!(service = "pay402-settler", %m_addr, "starting internal Prometheus /metrics listener");
+        metrics_task = Some(tokio::spawn(async move {
+            let _ = axum::serve(m_listener, m_router)
+                .with_graceful_shutdown(async move {
+                    let _ = m_rx.changed().await;
+                })
+                .await;
+        }));
+    }
+
     tracing::info!(
         service = "pay402-settler",
         protocol = pay402_core::PROTOCOL_VERSION,
+        env = ?cfg.env,
+        signer_mode = ?cfg.signer_mode,
+        metrics_bind_addr = ?cfg.metrics_bind_addr,
+        beta_max_per_tx_micro_usdc = cfg.beta_max_per_tx_micro_usdc,
+        min_eth_balance_wei = cfg.min_eth_balance_wei,
         relayer = %tx_manager.relayer_address(),
         splitter = %cfg.splitter_address,
         chain_id = cfg.chain_id,
@@ -349,6 +482,7 @@ async fn main() {
         tokio::select! {
             _ = &mut shutdown => {
                 tracing::info!(service = "pay402-settler", "received shutdown signal; exiting cleanly");
+                let _ = shutdown_tx.send(true);
                 break;
             }
             read_result = redis_read.xread_options::<_, _, StreamReadReply>(&stream_keys, &stream_ids, &read_opts) => {
@@ -367,6 +501,7 @@ async fn main() {
                                         "stream message missing payload field",
                                     )
                                     .await;
+                                    metrics.inc_dlq();
                                     ack_message(&mut redis_cmd, &cfg.stream_key, &cfg.consumer_group, &entry.id).await;
                                     continue;
                                 };
@@ -375,6 +510,7 @@ async fn main() {
                                     &db,
                                     &mut redis_cmd,
                                     &tx_manager,
+                                    &metrics,
                                     &entry.id,
                                     &raw_payload,
                                 )
@@ -389,5 +525,9 @@ async fn main() {
                 }
             }
         }
+    }
+
+    if let Some(task) = metrics_task {
+        let _ = task.await;
     }
 }

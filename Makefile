@@ -18,7 +18,7 @@ DETECT_FOUNDRY = \
 		FOUNDRY_BIN="$$(dirname "$$(command -v forge)")"; \
 	fi
 
-.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3 dashboard-check dashboard-test dashboard-build e2e-phase4 security-test load-test e2e-agent
+.PHONY: infra-up infra-down migrate check test contracts-build contracts-test contracts-slither contracts-deploy-local e2e-phase2 sdk-python-test sdk-ts-test e2e-phase3 dashboard-check dashboard-test dashboard-build e2e-phase4 security-test load-test e2e-agent monitor-test docker-build-prod e2e-phase6
 
 infra-up:
 	docker compose -f $(COMPOSE_FILE) up -d --wait
@@ -183,4 +183,50 @@ load-test:
 
 e2e-agent:
 	bash tests/agent-e2e/e2e-agent.sh
+
+monitor-test:
+	@set -e; \
+	if [ -x packages/sdk-python/.venv/bin/pytest ]; then \
+		packages/sdk-python/.venv/bin/pytest infra/monitor/test_watchdog.py -v; \
+	else \
+		pytest infra/monitor/test_watchdog.py -v; \
+	fi
+
+docker-build-prod:
+	@set -e; \
+	docker build -f infra/docker/proxy.Dockerfile -t pay402-proxy:prod .; \
+	docker build -f infra/docker/settler.Dockerfile -t pay402-settler:prod .; \
+	docker build -f infra/docker/dashboard.Dockerfile -t pay402-dashboard:prod .; \
+	echo "=== Production image sizes & user UIDs ==="; \
+	for img in pay402-proxy:prod pay402-settler:prod pay402-dashboard:prod; do \
+		USER_CFG="$$(docker inspect --format '{{.Config.User}}' "$$img")"; \
+		SIZE="$$(docker image inspect --format '{{.Size}}' "$$img")"; \
+		echo "$$img user=$$USER_CFG bytes=$$SIZE"; \
+		case "$$USER_CFG" in \
+			65532|65532:65532|nonroot) ;; \
+			*) echo "ERROR: $$img runs as non-expected user $$USER_CFG" >&2; exit 1 ;; \
+		esac; \
+	done; \
+	echo "=== Verifying zero /bin/sh in Rust distroless images ==="; \
+	for img in pay402-proxy:prod pay402-settler:prod; do \
+		if docker run --rm --entrypoint /bin/sh "$$img" -c "echo fail" >/dev/null 2>&1; then \
+			echo "ERROR: $$img contains /bin/sh!" >&2; \
+			exit 1; \
+		fi; \
+		echo "$$img: no /bin/sh confirmed"; \
+	done; \
+	echo "=== Validating infra/docker-compose.prod.yml ==="; \
+	POSTGRES_PASSWORD=ci_dummy_pg \
+	REDIS_PASSWORD=ci_dummy_redis \
+	RPC_URL=https://mainnet.base.org \
+	SPLITTER_CONTRACT_ADDRESS=0x1111111111111111111111111111111111111111 \
+	AWS_KMS_KEY_ID=alias/ci-dummy-key \
+	AWS_ACCESS_KEY_ID=ci_dummy_access \
+	AWS_SECRET_ACCESS_KEY=ci_dummy_secret \
+	PAY402_GATEWAY_PUBLIC_URL=https://pay402.example.com \
+	docker compose -f infra/docker-compose.prod.yml config --quiet; \
+	echo "OK: all 3 hardened production images & compose config verified."
+
+e2e-phase6:
+	bash tests/scripts/e2e-phase6.sh
 

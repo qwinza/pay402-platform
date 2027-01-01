@@ -1,5 +1,7 @@
 # Pay402 Platform — Implementation Status
 
+**Overall Project Status:** **PRODUCTION READY (Capped Beta)**
+
 ## Phase Summary
 
 | Phase | PRD | Status | Notes |
@@ -10,6 +12,57 @@
 | Fase 3 | `PRD-03-WALLET-FIREWALL-AND-SDK.md` | **DONE** | All 6 acceptance criteria passed (`make check && make test` 0 warnings / 43/43 incl. live Redis Lua, `make sdk-python-test` 21/21, `make sdk-ts-test` strict `tsc` + 12/12 `vitest` + build, `make migrate` 2× idempotent w/ strict least-privilege `pay402_proxy`, `make e2e-phase3` 8/8 incl. exact 2/20 TOCTOU concurrency split & `blocked_ledger=22`, `make e2e-phase2` 6/6 + `make contracts-test` 23/23 + zero isolation/float/process violations); ready for Fase 4 (`PRD-04-DASHBOARD-AND-CONTROL-PLANE.md`). |
 | Fase 4 | `PRD-04-DASHBOARD-AND-CONTROL-PLANE.md` | **DONE** | All 5 acceptance criteria passed (`make migrate` 2× idempotent w/ `sessions` & least-privilege `pay402_dashboard`, `make dashboard-check && make dashboard-test && make dashboard-build` strict `tsc` 0 errors / 19/19 `vitest` / clean Next.js 15.5.31 prod build, `make e2e-phase4` 7/7 incl. anti-IDOR, instant kill-switch & exact Anvil balances, full regressions `check`/`test`/`sdk-python`/`sdk-ts`/`contracts`/`e2e-phase2`/`e2e-phase3` + zero isolation/float/process violations); ready for Fase 5 (`PRD-05-SECURITY-TESTING-AND-HARDENING.md`). |
 | Fase 5 | `PRD-05-SECURITY-TESTING-AND-HARDENING.md` | **DONE** | All 7 acceptance criteria passed (`make check && make test` 0 warnings / 51/51 incl. 12,500 `proptest` cases + Slowloris/302-redirect/SSRF tests, `make security-test` SEC-01 1/99 & SEC-02 5/95 w/ exact Anvil balances & SEC-03..SEC-06 green, `make load-test` via `k6-docker` on release build: 107,028 reqs @ 2,097.12 RPS, `overhead_p95=2.15ms`, `402 p95=12.98ms`, `0` 5xx, `spike_429=15`, `recovery=100%`, `make e2e-agent` discovery + 2 settled + prompt injection blocked, full Fase 0–4 regressions + `docs/security/phase5-hardening-report.md`); ready for Fase 6 (`PRD-06-PRODUCTION-AND-CAPPED-LAUNCH.md`). |
+| Fase 6 | `PRD-06-PRODUCTION-AND-CAPPED-LAUNCH.md` | **DONE** | All 7 acceptance criteria passed (`make check && make test` 0 warnings / 61/61 incl. `AwsKmsSigner`, prod guard & live Redis Lua beta cap, `contracts-test` 28/28 incl. `DeployBaseMainnetTest` 5/5 + Slither 0 High/Medium, `monitor-test` 6/6, 3 hardened non-root `65532:65532` Docker images + zero `/bin/sh` distroless + valid prod compose, `e2e-phase6` PROD-01..06 w/ Mock AWS KMS Anvil settlement & webhook cooldown, CI YAML valid + runbook/checklist complete, full Fase 0–5 regressions green + zero isolation/float/process violations). |
+
+---
+
+## Fase 6 — Production Hardening, KMS/Multisig, CI/CD, Monitoring & Capped Mainnet Launch Readiness (Completed 2027-01-01)
+
+### Files Created / Modified
+- **Hygiene & Config:** `.dockerignore` (blocks `.git`, `.env*`, `target/`, `node_modules/`, `contracts/{out,cache,broadcast,lib}`, keys), `.env.example` (Phase 6 non-secret variables), `Cargo.toml` (`alloy` `consensus` feature, `async-trait`, `hmac`, `k256`), `Cargo.lock`, `Makefile` (`monitor-test`, `docker-build-prod`, `e2e-phase6`).
+- **Core Protocol:** `crates/pay402-core/src/protocol.rs` (added `ErrorCode::{BetaCapExceeded, GatewayPaused}` + serialization tests).
+- **Proxy Hardening (`services/proxy/src/`):** `lua/reserve_beta_cap.lua`, `lua/rollback_beta_cap.lua`, `firewall.rs` (global pause + capped beta Lua runners & live Redis tests), `metrics.rs` (isolated internal Prometheus `/metrics`), `config.rs`, `handlers.rs` (global pause `503`, per-tx/daily beta cap `403`, unified `rollback_all_reservations`), `main.rs` (`--healthcheck` flag + separate metrics listener).
+- **Settler Hardening & KMS (`services/settler/`):** `Cargo.toml`, `config.rs` (`PAY402_ENV` + `SETTLER_SIGNER_MODE` fail-closed prod guard, AWS KMS config w/ secret redaction, beta cap, min ETH balance, metrics listener), `signer.rs` (`AwsKmsSigner` w/ SigV4 HTTP, SPKI DER -> EVM address, ASN.1 DER + EIP-2 low-s normalization, parity derivation, `Signer`/`TxSigner` impls, `RelayerSigner` enum, unit + mock KMS HTTP tests), `metrics.rs`, `tx_manager.rs` (double beta cap check + min ETH balance guard), `main.rs` (`--healthcheck` flag + separate metrics listener).
+- **Base Mainnet Multisig Deploy Script (`contracts/`):** `script/DeployBaseMainnet.s.sol` (`block.chainid == 8453`, Base Mainnet USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, `treasury != relayer`, `owner != relayer`, `treasury.code.length > 0`, `owner.code.length > 0`), `test/DeployBaseMainnet.t.sol`.
+- **Hardened Containers, Compose & Edge TLS:** `apps/dashboard/next.config.ts` (`output: "standalone"`), removed `infra/docker/.gitkeep`, `infra/docker/{proxy.Dockerfile,settler.Dockerfile,dashboard.Dockerfile}`, `infra/docker-compose.prod.yml` (3 isolated networks, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, tmpfs, CPU/RAM limits), `infra/caddy/Caddyfile.example` (blocks `/metrics*` with `403`).
+- **Observability & Alerting (`infra/monitor/`):** `watchdog.py` (pure stdlib, integer-only calculations, 5 detectors, RESP2 Redis client, cooldown deduplication, fail-open dispatch, zero secret logging), `test_watchdog.py`.
+- **CI/CD & Docs:** `.github/workflows/ci.yml` (4 DevSecOps jobs + `cargo-audit` + Slither + `npm audit` + Trivy), `docs/security/incident-runbook.md`, `docs/security/mainnet-launch-checklist.md`.
+- **Phase 6 E2E Harness:** `tests/scripts/{e2e-phase6.sh,e2e_phase6_driver.py}` (Mock AWS KMS HTTP server + Mock Webhook receiver + PROD-01..PROD-06).
+
+### Acceptance Criteria Verification Results
+- [x] **1. `make check && PAY402_REQUIRE_REDIS_TESTS=1 make test`** — exit code `0`: `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**; **61 passed, 0 failed, 1 ignored (`e2e_phase2`)**:
+  - `pay402-core`: 30 + `fuzz_proptest` 6 (12,500 cases)
+  - `pay402-proxy`: 16 (incl. live Redis `beta_cap_lua_enforces_pause_cap_and_idempotent_rollback`, `lua_scripts_enforce_all_guards_and_idempotent_rollback`, `metrics::tests::renders_expected_prometheus_metrics`)
+  - `pay402-settler`: 9 (incl. `config_rejects_local_dev_signer_in_production`, `config_accepts_aws_kms_in_production_and_redacts_secrets`, `spki_der_matches_alloy_private_key_address`, `der_decode_normalizes_high_s_to_low_s_and_rejects_garbage`, `recover_parity_finds_exact_address`, `aws_kms_signer_signs_against_mock_http_server`, `renders_expected_settler_metrics`)
+- [x] **2. `make contracts-build && make contracts-test && make contracts-slither`** — exit code `0`: **28 passed, 0 failed, 0 skipped** (`DeployBaseMainnetTest`: 5/5, `PaymentSplitterTest`: 22/22 incl. 1,000 fuzz runs, `PaymentSplitterInvariantTest`: 1 suite / 256 runs / 8,192 calls / 0 reverts); Slither: **0 High, 0 Medium, 0 Low, 1 Informational** (`naming-convention` on `PaymentSplitter.USDC`).
+- [x] **3. `make monitor-test`** — exit code `0`: **6 passed, 0 failed** (all 5 anomaly detectors, 79%/80%/100% beta cap boundaries, Telegram/Discord/Generic Webhook payload formatters, Redis cooldown deduplication, fail-open alerting, zero secret/URL leakage).
+- [x] **4. `make docker-build-prod`** — exit code `0`:
+  - `pay402-proxy:prod`: `user=65532:65532`, `34,847,269 bytes` (~33.2 MiB), **no `/bin/sh` confirmed**
+  - `pay402-settler:prod`: `user=65532:65532`, `40,815,029 bytes` (~38.9 MiB), **no `/bin/sh` confirmed**
+  - `pay402-dashboard:prod`: `user=65532:65532`, `291,739,037 bytes` (~278.2 MiB)
+  - `docker compose -f infra/docker-compose.prod.yml config --quiet`: **OK**
+- [x] **5. `make e2e-phase6`** — exit code `0` (**6/6 scenarios passed, zero secret leaks**):
+  - `PROD-01 (Global Emergency Pause)`: `503 GATEWAY_PAUSED` in **`6.70ms`** -> resumed `402`.
+  - `PROD-02 (Capped Beta)`: per-tx overcap `403`, upstream `500` rollback=`0`, 2/2 paid calls filled global cap (`2000000`), 3rd blocked `403`.
+  - `PROD-03 (Prod Guard & Mock AWS KMS Settlement)`: `PAY402_ENV=production` + `local_dev` rejected (`exit=101`); `PAY402_ENV=production` + `aws_kms` (no `RELAYER_PRIVATE_KEY`) settled 2 transactions on Anvil (`payer=-2000000`, `provider=+1970000`, `treasury=+30000`, `splitter=0`).
+  - `PROD-04 (Prometheus /metrics)`: public `/metrics` returned `404`; internal proxy & settler `/metrics` returned exact expected counters.
+  - `PROD-05 (Watchdog Alerting)`: 2 `CRITICAL` alerts (`settlement_dlq_nonempty`, `beta_daily_cap_100`) delivered to Mock Webhook; 2nd run suppressed by Redis cooldown; zero URL leakage.
+  - `PROD-06 (Hardened Container Smoke)`: `pay402-proxy:prod` ran with `--read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,size=16m` and `--healthcheck` exited **`0`**.
+- [x] **6. CI Workflow & Operational Docs** — `.github/workflows/ci.yml` YAML valid (`rust-security-ci`, `contracts-ci`, `sdk-and-dashboard-ci`, `container-hardening-ci`); `docs/security/incident-runbook.md` and `docs/security/mainnet-launch-checklist.md` complete.
+- [x] **7. Full Phase 0–5 Regressions & Final Invariant Audits** — exit code `0`:
+  - `make sdk-python-test`: **21 passed, 0 failed**.
+  - `make sdk-ts-test`: strict `tsc` 0 errors, **12 passed**, clean build.
+  - `make dashboard-check && make dashboard-test && make dashboard-build`: strict `tsc` 0 errors, **19 passed**, clean standalone build (`apps/dashboard/.next/standalone/server.js`).
+  - `make e2e-phase2`: **6/6 passed** (`payer=9998000000`, `splitter=0`).
+  - `make e2e-phase3`: **8/8 passed** + live Redis Lua (`ok_count=2`, `blocked_count=18`, `audit_events=236`, `blocked_ledger=22`, `payer=9991000000`, `splitter=0`).
+  - `make e2e-phase4`: **7/7 passed** (`payer=9997000000`, `provider=2955000`, `treasury=45000`, `splitter=0`).
+  - `make security-test`: **6/6 passed** (`SEC-01` 1/99, `SEC-02` 5/95, `SEC-03` 18+5+redirect blocked, `SEC-04` Slowloris `3.0s`, `SEC-05` SQLi/CSRF/revoked, `SEC-06` `504` rollback + `503` fail-closed).
+  - `make e2e-agent`: **PASS** (discovery + 2 settled tasks `-1,500,000` exact + all prompt injections blocked).
+  - Isolation audit (`RELAYER_PRIVATE_KEY` in `services/proxy/` & `apps/dashboard/`): **0 matches**.
+  - Zero-float money audit: **0 code usages** (only 2 docstrings in `packages/sdk-python` documenting `TypeError` rejection of `float`).
+  - Leftover background processes: **0 running**.
+
+**Project status is now `PRODUCTION READY (Capped Beta)`. No live Base Mainnet broadcast was performed; follow `docs/security/mainnet-launch-checklist.md` for manual Go-Live.**
 
 ---
 

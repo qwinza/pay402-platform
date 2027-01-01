@@ -2724,6 +2724,7 @@ dependencies = [
  "once_cell",
  "serdect",
  "sha2",
+ "signature",
 ]
 
 [[package]]
@@ -3169,18 +3170,25 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "alloy-primitives",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
  "chrono",
  "hex",
+ "hmac",
+ "k256",
  "pay402-core",
  "redis",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
