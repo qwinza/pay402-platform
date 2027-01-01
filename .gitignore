@@ -11,6 +11,7 @@ target/
 node_modules/
 .pnpm-store/
 packages/sdk-ts/dist/
+packages/sdk-ts/*.tgz
 apps/dashboard/.next/
 apps/dashboard/next-env.d.ts
 tsconfig.tsbuildinfo
@@ -27,6 +28,8 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+packages/sdk-python/dist/
+packages/sdk-python/build/
 
 # Foundry artifacts
 broadcast/

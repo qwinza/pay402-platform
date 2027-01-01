@@ -1,19 +1,53 @@
 {
   "name": "@pay402/agent",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.2",
   "description": "Pay402 Agent Wallet Firewall & HTTP 402 (EIP-3009) Client SDK for TypeScript",
+  "license": "MIT",
+  "author": "Pay402 Contributors",
+  "homepage": "https://github.com/qwinza/pay402-platform#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qwinza/pay402-platform.git",
+    "directory": "packages/sdk-ts"
+  },
+  "bugs": {
+    "url": "https://github.com/qwinza/pay402-platform/issues"
+  },
+  "keywords": [
+    "pay402",
+    "http-402",
+    "x402",
+    "eip-3009",
+    "usdc",
+    "base",
+    "ai-agent",
+    "wallet-firewall",
+    "mcp",
+    "micropayments"
+  ],
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "main": "./dist/index.js",
+  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
       "default": "./dist/index.js"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",

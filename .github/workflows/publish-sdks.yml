@@ -1,0 +1,213 @@
+name: Publish Pay402 SDKs
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify packages only without publishing to PyPI or npm"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Verify Versions, Test & Build SDKs
+    runs-on: ubuntu-latest
+    outputs:
+      py_version: ${{ steps.version-check.outputs.py_version }}
+      ts_version: ${{ steps.version-check.outputs.ts_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "packages/sdk-python/pyproject.toml"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "packages/sdk-ts/package-lock.json"
+
+      - name: Verify SDK version parity and release tag match
+        id: version-check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          with open("packages/sdk-python/pyproject.toml", "rb") as f:
+              py_version = tomllib.load(f)["project"]["version"]
+          with open("packages/sdk-ts/package.json", "r", encoding="utf-8") as f:
+              ts_version = json.load(f)["version"]
+
+          def semver_to_pep440(ver: str) -> str:
+              m = re.fullmatch(
+                  r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?",
+                  ver,
+              )
+              if not m:
+                  raise ValueError(f"Unsupported SemVer format: {ver!r}")
+              base, pre, num = m.groups()
+              if pre is None:
+                  return base
+              mapping = {"alpha": "a", "beta": "b", "rc": "rc"}
+              return f"{base}{mapping[pre]}{num}"
+
+          expected_py = semver_to_pep440(ts_version)
+          if py_version != expected_py:
+              print(
+                  f"FAIL: version mismatch between sdk-ts ({ts_version}) "
+                  f"and sdk-python ({py_version}, expected {expected_py})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          release_tag = os.environ.get("RELEASE_TAG", "")
+          if event_name == "release":
+              expected_tag = f"v{ts_version}"
+              if release_tag != expected_tag:
+                  print(
+                      f"FAIL: release tag {release_tag!r} does not match "
+                      f"expected {expected_tag!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          print(f"OK: py_version={py_version} ts_version={ts_version} tag={release_tag or '(dispatch)'}")
+          out_path = os.environ.get("GITHUB_OUTPUT")
+          if out_path:
+              with open(out_path, "a", encoding="utf-8") as out:
+                  out.write(f"py_version={py_version}\n")
+                  out.write(f"ts_version={ts_version}\n")
+          PY
+
+      - name: Test, build & validate Python SDK
+        run: |
+          python -m pip install --upgrade pip build "twine>=6.1.0"
+          pip install -e "packages/sdk-python[dev]"
+          pytest packages/sdk-python/tests -v
+          rm -rf dist-python
+          python -m build packages/sdk-python --outdir dist-python
+          twine check --strict dist-python/*
+
+      - name: Test, build & pack TypeScript SDK
+        working-directory: packages/sdk-ts
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+          rm -rf ../../dist-npm
+          mkdir -p ../../dist-npm
+          npm pack --pack-destination ../../dist-npm
+          echo "=== npm tarball contents ==="
+          tar -tzf ../../dist-npm/*.tgz
+
+      - name: Upload Python distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist-python/*
+          retention-days: 7
+
+      - name: Upload npm distribution artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-dist
+          path: dist-npm/*.tgz
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish pay402-agent to PyPI (OIDC)
+    needs: verify-and-build
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.dry_run != true)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pay402-agent
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist-python
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist-python/
+
+  publish-npm:
+    name: Publish @pay402/agent to npm (OIDC / Provenance)
+    needs: verify-and-build
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.dry_run != true)
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@pay402/agent
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Omit registry-url so setup-node does not write an empty ${NODE_AUTH_TOKEN}
+      # placeholder to .npmrc, which breaks npm OIDC Trusted Publishing.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download npm distribution artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: dist-npm
+
+      - name: Publish package tarball to npm with provenance
+        env:
+          TS_VERSION: ${{ needs.verify-and-build.outputs.ts_version }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "Using NPM_TOKEN fallback authentication."
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${HOME}/.npmrc"
+            chmod 600 "${HOME}/.npmrc"
+          else
+            echo "No NPM_TOKEN set; using npm OIDC Trusted Publishing."
+            unset NODE_AUTH_TOKEN
+          fi
+
+          TAG_ARGS=()
+          case "${TS_VERSION}" in
+            *-alpha.*) TAG_ARGS=(--tag alpha) ;;
+            *-beta.*)  TAG_ARGS=(--tag beta) ;;
+            *-rc.*)    TAG_ARGS=(--tag rc) ;;
+            *-*)       TAG_ARGS=(--tag next) ;;
+          esac
+
+          TARBALL="$(ls -1 dist-npm/*.tgz | head -n 1)"
+          echo "Publishing ${TARBALL} (dist-tag args: ${TAG_ARGS[*]:-latest})"
+          npm publish "${TARBALL}" --provenance --access public "${TAG_ARGS[@]}"
+

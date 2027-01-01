@@ -1,18 +1,50 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pay402-agent"
-version = "0.1.0"
+version = "0.1.0b2"
 description = "Pay402 Agent Wallet Firewall & HTTP 402 (EIP-3009) Client SDK for Python"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Pay402 Contributors" }]
 requires-python = ">=3.11"
+keywords = [
+    "pay402",
+    "http-402",
+    "x402",
+    "eip-3009",
+    "usdc",
+    "base",
+    "ai-agent",
+    "wallet-firewall",
+    "mcp",
+    "micropayments",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Security :: Cryptography",
+]
 dependencies = [
     "httpx>=0.27.0",
     "eth-account>=0.13.0",
     "eth-abi>=5.1.0",
     "eth-utils>=5.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/qwinza/pay402-platform"
+Repository = "https://github.com/qwinza/pay402-platform"
+Issues = "https://github.com/qwinza/pay402-platform/issues"
+Changelog = "https://github.com/qwinza/pay402-platform/releases"
 
 [project.optional-dependencies]
 dev = [
