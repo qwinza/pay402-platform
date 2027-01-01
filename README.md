@@ -1,3 +1,9 @@
+### 90-Second Walkthrough (`v0.1.0-beta.2`)
+
+[![Watch the Pay402 90-Second Demo](https://img.youtube.com/vi/hZjN-c1hhZM/maxresdefault.jpg)](https://youtu.be/hZjN-c1hhZM)
+
+> **[Watch the 90-second demo on YouTube](https://youtu.be/hZjN-c1hhZM)** — HTTP 402 → EIP-3009 trace, instant Kill-Switch enforcement, Base Sepolia settlement proof, and DevSecOps audit ledger.
+
 # Pay402 Gateway & Agent Wallet Firewall
 
 Pay402 is a payment-gating reverse proxy and spending firewall for HTTP `402 Payment Required` REST and MCP (JSON-RPC 2.0) APIs. Autonomous AI agents pay per request in Base USDC via signed EIP-3009 authorizations (`receiveWithAuthorization`) while strict client-side and server-side atomic firewalls bound every dollar spent.
