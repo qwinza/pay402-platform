@@ -6,15 +6,19 @@ import {
   HEADER_FIREWALL_DAILY_REMAINING,
   HEADER_PAYMENT,
   HEADER_PAYMENT_REQUIRED,
-  HEADER_PAYMENT_RESPONSE,
+  parseHttp402Challenge,
   parsePaymentChallengeHeader,
-  parsePaymentResponseHeader,
+  parsePaymentResponseFromHeaders,
   signReceiveWithAuthorization,
   type PaymentChallenge,
   type PaymentResponseHeader,
 } from "./crypto.js";
 import { GatewayBlockedError, ProtocolError } from "./errors.js";
-import type { LocalWalletFirewall } from "./firewall.js";
+import {
+  LocalWalletFirewall,
+  type FirewallMode,
+  type LocalWalletFirewallOptions,
+} from "./firewall.js";
 
 const UNBILLED_STATUS_CODES = new Set([402, 403, 409, 429, 502, 504]);
 
@@ -42,6 +46,16 @@ export type SignerFn = (privateKey: string, challenge: PaymentChallenge) => Prom
 export interface Pay402AgentClientOptions {
   readonly privateKey: string;
   readonly firewall: LocalWalletFirewall;
+  readonly policyKey?: string;
+  readonly mode?: FirewallMode;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly signerFn?: SignerFn;
+}
+
+export interface Pay402FirewallClientOptions
+  extends Omit<LocalWalletFirewallOptions, "mode"> {
+  readonly privateKey: string;
+  readonly firewall?: LocalWalletFirewall;
   readonly policyKey?: string;
   readonly fetchImpl?: typeof globalThis.fetch;
   readonly signerFn?: SignerFn;
@@ -111,6 +125,7 @@ export class Pay402AgentClient {
   #policyKey: string | undefined;
   readonly walletAddress: `0x${string}`;
   readonly firewall: LocalWalletFirewall;
+  readonly mode: FirewallMode;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly signerFn: SignerFn;
 
@@ -125,19 +140,25 @@ export class Pay402AgentClient {
         ? options.policyKey.trim()
         : undefined;
     this.firewall = options.firewall;
+    const effectiveMode = options.mode ?? options.firewall.mode;
+    if (effectiveMode !== "gateway" && effectiveMode !== "agnostic") {
+      throw new Error(`mode must be 'gateway' or 'agnostic' (got '${String(effectiveMode)}')`);
+    }
+    this.mode = effectiveMode;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.signerFn = options.signerFn ?? signReceiveWithAuthorization;
   }
 
-  toJSON(): { walletAddress: string; hasPolicyKey: boolean } {
+  toJSON(): { walletAddress: string; mode: FirewallMode; hasPolicyKey: boolean } {
     return {
       walletAddress: this.walletAddress,
+      mode: this.mode,
       hasPolicyKey: this.#policyKey !== undefined,
     };
   }
 
   [util.inspect.custom](): string {
-    return `Pay402AgentClient(walletAddress='${this.walletAddress}', hasPolicyKey=${this.#policyKey !== undefined})`;
+    return `${this.constructor.name}(walletAddress='${this.walletAddress}', mode='${this.mode}', hasPolicyKey=${this.#policyKey !== undefined})`;
   }
 
   toString(): string {
@@ -162,6 +183,7 @@ export class Pay402AgentClient {
       mcpTool?: string;
     },
   ): Promise<Pay402Response> {
+    this.firewall.verifyNotFrozen(url);
     this.firewall.verifyDomain(url);
 
     const headers = this.buildHeaders(options?.headers);
@@ -187,6 +209,7 @@ export class Pay402AgentClient {
       method: upperMethod,
       headers,
       body: bodyBytes.byteLength > 0 ? Buffer.from(bodyBytes) : undefined,
+      redirect: "manual",
     });
 
     if (initial.status === 403 || initial.status === 409 || initial.status === 429) {
@@ -198,12 +221,24 @@ export class Pay402AgentClient {
       return makeResponse(initial.status, initial.headers, buf);
     }
 
-    const challengeHeader = initial.headers.get(HEADER_PAYMENT_REQUIRED);
-    if (!challengeHeader) {
-      throw new ProtocolError(`HTTP 402 response missing ${HEADER_PAYMENT_REQUIRED} header`);
+    let challenge: PaymentChallenge;
+    if (this.mode === "agnostic") {
+      const initialBody = new Uint8Array(await initial.arrayBuffer());
+      challenge = parseHttp402Challenge({
+        headers: initial.headers,
+        body: initialBody,
+        url,
+        nowSecs: this.firewall.nowMs() / 1000n,
+        allowedChainIds: this.firewall.allowedChainIds,
+        allowedAssets: this.firewall.allowedAssets,
+      });
+    } else {
+      const challengeHeader = initial.headers.get(HEADER_PAYMENT_REQUIRED);
+      if (!challengeHeader) {
+        throw new ProtocolError(`HTTP 402 response missing ${HEADER_PAYMENT_REQUIRED} header`);
+      }
+      challenge = parsePaymentChallengeHeader(challengeHeader);
     }
-
-    const challenge = parsePaymentChallengeHeader(challengeHeader);
 
     // Pre-signing verification & local budget reservation MUST complete before touching #privateKey.
     const reservation = await this.firewall.verifyAndReserve({
@@ -214,16 +249,16 @@ export class Pay402AgentClient {
       challenge,
     });
 
-    let xPayment: string;
+    let signedPayment: string;
     try {
-      xPayment = await this.signerFn(this.#privateKey, challenge);
+      signedPayment = await this.signerFn(this.#privateKey, challenge);
     } catch (err) {
       await this.firewall.rollback(reservation.reservationId);
       throw err;
     }
 
     const retryHeaders = new Headers(headers);
-    retryHeaders.set(HEADER_PAYMENT, xPayment);
+    retryHeaders.set(challenge.paymentHeaderName ?? HEADER_PAYMENT, signedPayment);
 
     let paid: Response;
     try {
@@ -231,6 +266,7 @@ export class Pay402AgentClient {
         method: upperMethod,
         headers: retryHeaders,
         body: bodyBytes.byteLength > 0 ? Buffer.from(bodyBytes) : undefined,
+        redirect: "manual",
       });
     } catch (err) {
       await this.firewall.rollback(reservation.reservationId);
@@ -247,8 +283,7 @@ export class Pay402AgentClient {
     }
 
     const buf = new Uint8Array(await paid.arrayBuffer());
-    const payRespHdr = paid.headers.get(HEADER_PAYMENT_RESPONSE);
-    const parsedPayResp = payRespHdr ? parsePaymentResponseHeader(payRespHdr) : undefined;
+    const parsedPayResp = parsePaymentResponseFromHeaders(paid.headers, challenge.amountMicroUsdc);
     return makeResponse(paid.status, paid.headers, buf, parsedPayResp);
   }
 
@@ -302,3 +337,96 @@ export class Pay402AgentClient {
   }
 }
 
+export class Pay402FirewallClient extends Pay402AgentClient {
+  constructor(options: Pay402FirewallClientOptions) {
+    const firewall =
+      options.firewall ??
+      new LocalWalletFirewall({
+        mode: "agnostic",
+        maxPerCallMicro: options.maxPerCallMicro,
+        maxPerCallMicroUsdc: options.maxPerCallMicroUsdc,
+        sessionBudgetMicro: options.sessionBudgetMicro,
+        dailyLimitMicroUsdc: options.dailyLimitMicroUsdc,
+        dailyLimitMicro: options.dailyLimitMicro,
+        allowedDomains: options.allowedDomains,
+        allowAnyDomain: options.allowAnyDomain,
+        allowedNetworks: options.allowedNetworks,
+        allowedChainIds: options.allowedChainIds,
+        allowedAssets: options.allowedAssets,
+        allowAnyAsset: options.allowAnyAsset,
+        allowInsecureLocalhost: options.allowInsecureLocalhost ?? false,
+        localLoopThreshold10s: options.localLoopThreshold10s,
+        stateFile: options.stateFile,
+        spendStore: options.spendStore,
+        onDecision: options.onDecision,
+        killSwitchEnvVar: options.killSwitchEnvVar,
+        nowMsFn: options.nowMsFn,
+      });
+
+    super({
+      privateKey: options.privateKey,
+      firewall,
+      policyKey: options.policyKey,
+      mode: "agnostic",
+      fetchImpl: options.fetchImpl,
+      signerFn: options.signerFn,
+    });
+  }
+
+  get isFrozen(): boolean {
+    return this.firewall.isFrozen;
+  }
+
+  freeze(reason = "manual freeze"): void {
+    this.firewall.freeze(reason);
+  }
+
+  unfreeze(): void {
+    this.firewall.unfreeze();
+  }
+
+  wrapFetch(): typeof globalThis.fetch {
+    const self = this;
+    return async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      const reqHeaders: Record<string, string> = {};
+      if (input instanceof Request) {
+        input.headers.forEach((v, k) => {
+          reqHeaders[k] = v;
+        });
+      }
+      if (init?.headers) {
+        new Headers(init.headers).forEach((v, k) => {
+          reqHeaders[k] = v;
+        });
+      }
+
+      let bodyBytes: Uint8Array | undefined;
+      if (typeof init?.body === "string") {
+        bodyBytes = new TextEncoder().encode(init.body);
+      } else if (init?.body instanceof Uint8Array) {
+        bodyBytes = init.body;
+      } else if (init?.body instanceof ArrayBuffer) {
+        bodyBytes = new Uint8Array(init.body);
+      } else if (ArrayBuffer.isView(init?.body)) {
+        bodyBytes = new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength);
+      } else if (input instanceof Request && input.body !== null) {
+        bodyBytes = new Uint8Array(await input.arrayBuffer());
+      }
+
+      const resp = await self.request(method, url, {
+        headers: reqHeaders,
+        body: bodyBytes,
+      });
+      return new Response(Buffer.from(resp.body), {
+        status: resp.status,
+        headers: resp.headers,
+      });
+    };
+  }
+}
+
+export function createFirewallFetch(options: Pay402FirewallClientOptions): typeof globalThis.fetch {
+  return new Pay402FirewallClient(options).wrapFetch();
+}

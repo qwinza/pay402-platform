@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 import httpx
 
@@ -13,22 +14,24 @@ from .crypto import (
     HEADER_FIREWALL_DAILY_REMAINING,
     HEADER_PAYMENT,
     HEADER_PAYMENT_REQUIRED,
-    HEADER_PAYMENT_RESPONSE,
+    KILL_SWITCH_ENV_VAR,
     PaymentChallenge,
     PaymentResponse,
     derive_wallet_address,
+    parse_http_402_challenge,
+    parse_payment_response_header,
     require_micro_usdc,
     sign_receive_with_authorization,
 )
 from .errors import GatewayBlockedError, ProtocolError
-from .firewall import LocalWalletFirewall
+from .firewall import FirewallMode, LocalWalletFirewall, OnDecisionCallback, SpendStateStore
 
 _UNBILLED_STATUS_CODES = frozenset({402, 403, 409, 429, 502, 504})
 
 
 @dataclass(frozen=True)
 class Pay402Response:
-    """HTTP response enriched with optional parsed Pay402 settlement metadata."""
+    """HTTP response enriched with optional parsed Pay402/x402 settlement metadata."""
 
     status_code: int
     headers: httpx.Headers
@@ -104,6 +107,7 @@ class Pay402AgentClient:
         private_key: str,
         firewall: LocalWalletFirewall,
         policy_key: Optional[str] = None,
+        mode: Optional[FirewallMode] = None,
         http_client: Optional[httpx.AsyncClient] = None,
         timeout_secs: int = 30,
         signer_fn: Optional[Callable[[str, PaymentChallenge], str]] = None,
@@ -112,11 +116,20 @@ class Pay402AgentClient:
             raise ValueError("private_key must be a non-empty hex string")
         self._private_key = private_key.strip()
         self._wallet_address = derive_wallet_address(self._private_key)
-        self._policy_key = policy_key.strip() if isinstance(policy_key, str) and policy_key.strip() else None
+        self._policy_key = (
+            policy_key.strip() if isinstance(policy_key, str) and policy_key.strip() else None
+        )
         self._firewall = firewall
+        effective_mode = mode if mode is not None else firewall.mode
+        if effective_mode not in ("gateway", "agnostic"):
+            raise ValueError(f"mode must be 'gateway' or 'agnostic' (got '{effective_mode}')")
+        self._mode: FirewallMode = effective_mode
         self._signer_fn = signer_fn or sign_receive_with_authorization
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=timeout_secs)
+        self._http = http_client or httpx.AsyncClient(
+            timeout=timeout_secs,
+            follow_redirects=False,
+        )
 
     @property
     def wallet_address(self) -> str:
@@ -126,10 +139,14 @@ class Pay402AgentClient:
     def firewall(self) -> LocalWalletFirewall:
         return self._firewall
 
+    @property
+    def mode(self) -> FirewallMode:
+        return self._mode
+
     def __repr__(self) -> str:
         return (
-            f"Pay402AgentClient(wallet_address='{self._wallet_address}', "
-            f"has_policy_key={self._policy_key is not None})"
+            f"{type(self).__name__}(wallet_address='{self._wallet_address}', "
+            f"mode='{self._mode}', has_policy_key={self._policy_key is not None})"
         )
 
     def __str__(self) -> str:
@@ -164,7 +181,8 @@ class Pay402AgentClient:
         headers: Optional[Mapping[str, str]] = None,
         mcp_tool: Optional[str] = None,
     ) -> Pay402Response:
-        # Fail-closed local domain check before sending even the initial request.
+        # Fail-closed local kill-switch and domain/SSRF checks before sending initial request.
+        self._firewall.verify_not_frozen(url)
         self._firewall.verify_domain(url)
 
         req_headers = self._build_headers(headers)
@@ -182,6 +200,7 @@ class Pay402AgentClient:
             url,
             headers=req_headers,
             content=body_bytes,
+            follow_redirects=False,
         )
 
         if initial.status_code in (403, 409, 429):
@@ -195,11 +214,20 @@ class Pay402AgentClient:
                 daily_remaining_micro=_parse_daily_remaining(initial.headers),
             )
 
-        challenge_header = initial.headers.get(HEADER_PAYMENT_REQUIRED)
-        if not challenge_header:
-            raise ProtocolError(f"HTTP 402 response missing {HEADER_PAYMENT_REQUIRED} header")
-
-        challenge = PaymentChallenge.from_header(challenge_header)
+        if self._mode == "agnostic":
+            challenge = parse_http_402_challenge(
+                initial.headers,
+                initial.content,
+                url=url,
+                now_secs=self._firewall.now_ms() // 1_000,
+                allowed_chain_ids=self._firewall.allowed_chain_ids,
+                allowed_assets=self._firewall.allowed_assets,
+            )
+        else:
+            challenge_header = initial.headers.get(HEADER_PAYMENT_REQUIRED)
+            if not challenge_header:
+                raise ProtocolError(f"HTTP 402 response missing {HEADER_PAYMENT_REQUIRED} header")
+            challenge = PaymentChallenge.from_header(challenge_header)
 
         # Pre-signing verification & local budget reservation MUST complete before touching _private_key.
         reservation = await self._firewall.verify_and_reserve(
@@ -211,13 +239,13 @@ class Pay402AgentClient:
         )
 
         try:
-            x_payment = self._signer_fn(self._private_key, challenge)
+            signed_payment = self._signer_fn(self._private_key, challenge)
         except Exception:
             await self._firewall.rollback(reservation.reservation_id)
             raise
 
         retry_headers = dict(req_headers)
-        retry_headers[HEADER_PAYMENT] = x_payment
+        retry_headers[challenge.payment_header_name or HEADER_PAYMENT] = signed_payment
 
         try:
             paid = await self._http.request(
@@ -225,6 +253,7 @@ class Pay402AgentClient:
                 url,
                 headers=retry_headers,
                 content=body_bytes,
+                follow_redirects=False,
             )
         except Exception:
             await self._firewall.rollback(reservation.reservation_id)
@@ -241,8 +270,10 @@ class Pay402AgentClient:
                 daily_remaining_micro=_parse_daily_remaining(paid.headers),
             )
 
-        pay_resp_hdr = paid.headers.get(HEADER_PAYMENT_RESPONSE)
-        parsed_pay_resp = PaymentResponse.from_header(pay_resp_hdr) if pay_resp_hdr else None
+        parsed_pay_resp = parse_payment_response_header(
+            paid.headers,
+            fallback_amount_micro=challenge.amount_micro_usdc,
+        )
         return Pay402Response(
             status_code=paid.status_code,
             headers=paid.headers,
@@ -307,3 +338,76 @@ class Pay402AgentClient:
             daily_remaining_micro=resp.daily_remaining_micro,
         )
 
+
+class Pay402FirewallClient(Pay402AgentClient):
+    """Standalone facilitator-agnostic HTTP 402 Firewall client (no proxy or Redis required).
+
+    Supports both Pay402 `X-PAYMENT-REQUIRED` (`pay402-v1`) and standard x402
+    `PAYMENT-REQUIRED` / JSON `accepts[]` (`exact` EIP-3009 USDC on Base / Base Sepolia).
+    """
+
+    def __init__(
+        self,
+        *,
+        private_key: str,
+        firewall: Optional[LocalWalletFirewall] = None,
+        max_per_call_micro_usdc: Optional[int] = None,
+        daily_limit_micro_usdc: Optional[int] = None,
+        session_budget_micro: Optional[int] = None,
+        allowed_domains: Iterable[str] = (),
+        allow_any_domain: bool = False,
+        allowed_chain_ids: Optional[Iterable[int]] = None,
+        allowed_networks: Optional[Iterable[str]] = None,
+        allowed_assets: Iterable[str] = (),
+        allow_any_asset: bool = False,
+        allow_insecure_localhost: bool = False,
+        local_loop_threshold_10s: int = 5,
+        state_file: Optional[str | Path] = None,
+        spend_store: Optional[SpendStateStore] = None,
+        on_decision: Optional[OnDecisionCallback] = None,
+        now_ms_fn: Optional[Callable[[], int]] = None,
+        kill_switch_env_var: str = KILL_SWITCH_ENV_VAR,
+        policy_key: Optional[str] = None,
+        http_client: Optional[httpx.AsyncClient] = None,
+        timeout_secs: int = 30,
+        signer_fn: Optional[Callable[[str, PaymentChallenge], str]] = None,
+    ) -> None:
+        if firewall is None:
+            firewall = LocalWalletFirewall(
+                mode="agnostic",
+                max_per_call_micro_usdc=max_per_call_micro_usdc,
+                daily_limit_micro_usdc=daily_limit_micro_usdc,
+                session_budget_micro=session_budget_micro,
+                allowed_domains=allowed_domains,
+                allow_any_domain=allow_any_domain,
+                allowed_chain_ids=allowed_chain_ids,
+                allowed_networks=allowed_networks,
+                allowed_assets=allowed_assets,
+                allow_any_asset=allow_any_asset,
+                allow_insecure_localhost=allow_insecure_localhost,
+                local_loop_threshold_10s=local_loop_threshold_10s,
+                state_file=state_file,
+                spend_store=spend_store,
+                on_decision=on_decision,
+                now_ms_fn=now_ms_fn,
+                kill_switch_env_var=kill_switch_env_var,
+            )
+        super().__init__(
+            private_key=private_key,
+            firewall=firewall,
+            policy_key=policy_key,
+            mode="agnostic",
+            http_client=http_client,
+            timeout_secs=timeout_secs,
+            signer_fn=signer_fn,
+        )
+
+    @property
+    def is_frozen(self) -> bool:
+        return self._firewall.is_frozen
+
+    def freeze(self, reason: str = "manual freeze") -> None:
+        self._firewall.freeze(reason)
+
+    def unfreeze(self) -> None:
+        self._firewall.unfreeze()

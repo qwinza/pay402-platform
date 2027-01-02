@@ -14,6 +14,38 @@
 | Fase 5 | `PRD-05-SECURITY-TESTING-AND-HARDENING.md` | **DONE** | All 7 acceptance criteria passed (`make check && make test` 0 warnings / 51/51 incl. 12,500 `proptest` cases + Slowloris/302-redirect/SSRF tests, `make security-test` SEC-01 1/99 & SEC-02 5/95 w/ exact Anvil balances & SEC-03..SEC-06 green, `make load-test` via `k6-docker` on release build: 107,028 reqs @ 2,097.12 RPS, `overhead_p95=2.15ms`, `402 p95=12.98ms`, `0` 5xx, `spike_429=15`, `recovery=100%`, `make e2e-agent` discovery + 2 settled + prompt injection blocked, full Fase 0–4 regressions + `docs/security/phase5-hardening-report.md`); ready for Fase 6 (`PRD-06-PRODUCTION-AND-CAPPED-LAUNCH.md`). |
 | Fase 6 | `PRD-06-PRODUCTION-AND-CAPPED-LAUNCH.md` | **DONE** | All 7 acceptance criteria passed (`make check && make test` 0 warnings / 61/61 incl. `AwsKmsSigner`, prod guard & live Redis Lua beta cap, `contracts-test` 28/28 incl. `DeployBaseMainnetTest` 5/5 + Slither 0 High/Medium, `monitor-test` 6/6, 3 hardened non-root `65532:65532` Docker images + zero `/bin/sh` distroless + valid prod compose, `e2e-phase6` PROD-01..06 w/ Mock AWS KMS Anvil settlement & webhook cooldown, CI YAML valid + runbook/checklist complete, full Fase 0–5 regressions green + zero isolation/float/process violations). |
 | Fase 7 | `PRD-07-DEMO-VIDEO-PIPELINE.md` | **DONE** | Isolated Remotion + `@remotion/google-fonts` (`Inter`, `JetBrains Mono`) + Playwright + FFmpeg pipeline in `tools/demo-video/` overhauled to Swiss editorial infrastructure design (`#09090B` + `64px` grid, `#111113`, `1px solid #27272A`, Base Blue `#0052FF` accent, zero glow/pills/traffic-lights). Renders 90.0s (`2700` frames) `1920x1080` `30 fps` H.264 `yuv420p` `+faststart` + stereo AAC MP4 (`3.92 MB`), 2-column `pay402-demo-thumbnail.png` (explicit `95 / 100 TOCTOU attacks blocked`), and `3x2` `pay402-demo-contact-sheet.png`. |
+| Fase 8 | `PRD-08-AGNOSTIC-SDK-FIREWALL.md` | **DONE** | Facilitator-agnostic standalone firewall mode (`mode="agnostic"`, `Pay402FirewallClient`, TS `createFirewallFetch`) across `packages/sdk-python` & `packages/sdk-ts` w/ normalized Pay402 + x402 v1/v2 parsing, SSRF-safe scheme/IP guards, cross-chain USDC checks, atomic JSON file daily spend persistence, local Kill-Switch (`freeze()` / `PAY402_KILL_SWITCH=1`), `on_decision` audit hook, and 2 zero-infra quickstarts. `make sdk-python-test` **29/29**, `make sdk-ts-test` strict `tsc` + **18/18** + clean build, `make check` **0 warnings/errors**; `contracts/` & `services/proxy/` untouched; no version bump/tag (`v0.1.0-beta.3` deferred to Fase 11). |
+
+---
+
+## Fase 8 — Facilitator-Agnostic SDK Firewall & 5-Minute Zero-Infra Quickstart (Completed 2027-01-03)
+
+### Files Created / Modified
+- **PRD:** `docs/prd/PRD-08-AGNOSTIC-SDK-FIREWALL.md` (canonical specification for `mode="gateway"|"agnostic"`, normalized x402 v1/v2 + `pay402-v1` parsing, 5-layer pre-sign guards, `on_decision` audit hook, atomic `JsonFileSpendStore`, and quickstart acceptance criteria).
+- **Python SDK (`packages/sdk-python/` — version kept at `0.1.0b2`):**
+  - `src/pay402_agent/crypto.py`: Base/Base Sepolia Circle USDC constants, `normalize_network_and_chain_id`, strict integer parser, `parse_http_402_challenge` (`X-PAYMENT-REQUIRED` → `PAYMENT-REQUIRED` → JSON `accepts[]`), `parse_payment_response_header`, x402 v1/v2 EIP-3009 signing with capped `<= 120s` window and low-`s` normalization.
+  - `src/pay402_agent/firewall.py`: `FirewallDecisionEvent`, `InMemorySpendStore`, atomic `JsonFileSpendStore` (`0o600`, temp+replace, fail-closed `STATE_STORE_CORRUPT`), `mode="agnostic"` defaults, `daily_limit_micro_usdc`, SSRF-safe scheme & IP checks (incl. IPv4-mapped IPv6), cross-chain USDC mismatch guard, `freeze()`/`unfreeze()` + `PAY402_KILL_SWITCH` env var, `on_decision` callback (fail-closed on `ALLOW`), and `now_ms()`.
+  - `src/pay402_agent/client.py`: `Pay402AgentClient` `mode` option + `follow_redirects=False` + `verify_not_frozen` + `parse_http_402_challenge` using `firewall.now_ms()`, and `Pay402FirewallClient` standalone wrapper.
+  - `src/pay402_agent/__init__.py`: exported new public API while preserving 100% backward compatibility.
+  - `tests/test_agnostic.py`: 8 comprehensive unit/integration tests.
+- **TypeScript SDK (`packages/sdk-ts/` — version kept at `0.1.0-beta.2`):**
+  - `src/crypto.ts`: Base/Base Sepolia Circle USDC constants, `normalizeNetworkAndChainId`, strict unsigned integer parser, `parseHttp402Challenge`, `parsePaymentResponseFromHeaders`, x402 v1/v2 EIP-3009 signing.
+  - `src/firewall.ts`: `FirewallDecisionEvent`, `InMemorySpendStore`, atomic `JsonFileSpendStore`, `mode: "agnostic"` defaults, `dailyLimitMicroUsdc`, SSRF-safe scheme & IPv4/IPv6 checks, cross-chain USDC guard, `freeze()`/`unfreeze()` + `PAY402_KILL_SWITCH` env var, `onDecision` callback, and `nowMs()`.
+  - `src/client.ts`: `Pay402AgentClient` `mode` option + `redirect: "manual"` + `verifyNotFrozen` + `parseHttp402Challenge` using `firewall.nowMs()`, `Pay402FirewallClient` (incl. `wrapFetch()`), and `createFirewallFetch`.
+  - `src/index.ts`: exported all new public API and types.
+  - `test/agnostic.test.ts`: 6 comprehensive Vitest tests.
+- **Zero-Infra Quickstart Examples (`examples/`):**
+  - `examples/standalone-firewall-python/quickstart.py` (self-contained mock x402 v2 server + `< 25` lines core firewall usage).
+  - `examples/standalone-firewall-ts/quickstart.ts` (self-contained `node:http` mock x402 v2 server + `< 25` lines core firewall usage).
+
+### Acceptance Criteria Verification Results
+- [x] **1. `make sdk-python-test`** — exit code `0`, **29 passed, 0 failed** (`1.65s`, Python 3.11.9 venv: 21 existing + 8 new `test_agnostic.py`).
+- [x] **2. `make sdk-ts-test`** — exit code `0`: `tsc --noEmit` strict **0 errors**, `vitest run` **4 files, 18 passed, 0 failed** (`2.70s`: 12 existing + 6 new `agnostic.test.ts`), clean `dist/` build.
+- [x] **3. Zero-Infra Quickstart Runs** — both exited `0`:
+  - `quickstart.py`: `/cheap` → `ALLOW OK` (`HTTP 200 {'ok': True, 'paidMicroUsdc': '100000'}`), `/expensive` → `BLOCKED (MAX_PER_CALL_EXCEEDED)`, post-`freeze()` `/cheap` → `BLOCKED (KILL_SWITCH_ACTIVE)`.
+  - `quickstart.ts`: `/cheap` → `ALLOW OK` (`HTTP 200 {"ok":true,"paidMicroUsdc":"100000"}`), `/expensive` → `BLOCKED (MAX_PER_CALL_EXCEEDED)`, post-`freeze()` `/cheap` → `BLOCKED (KILL_SWITCH_ACTIVE)`.
+- [x] **4. `make check`** — exit code `0`: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings, 0 errors**.
+- [x] **5. Scope & Security Invariants** — `git diff --name-only contracts/ services/proxy/` empty; SDK versions unchanged (`0.1.0b2` / `0.1.0-beta.2`, no release tag created); zero-float audit **0 matches**; `RELAYER_PRIVATE_KEY` isolation audit **0 matches**.
 
 ---
 
